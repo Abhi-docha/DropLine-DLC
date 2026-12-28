@@ -1,0 +1,356 @@
+name: "DropLine VISUAL SCOUT #1 (90-Sec Fast Run): Generate 4 Numbered Approval Sheets (Weapons, Operators, Buildings, Vehicles & Trees) — Zero Broken Models Ever Again"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  visual-asset-scout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Imaging & Requests"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+
+      - name: "Scout Top Verified Candidates & Render 4 Numbered Visual Approval Sheets"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/scout/out
+
+          python3 -u - << 'SCOUT_PY'
+          import io
+          import json
+          import os
+          import time
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          OUT = Path("/tmp/scout/out")
+
+          sf = requests.Session()
+          sf_hdr = {"User-Agent": f"DropLine-VisualScout/1.4 (https://github.com/{REPO})"}
+          if TOKEN:
+              sf_hdr["Authorization"] = f"Token {TOKEN}"
+          sf.headers.update(sf_hdr)
+
+          ph = requests.Session()
+          ph.headers.update({"User-Agent": f"DropLine-VisualScout/1.4 (https://github.com/{REPO}; curated fps asset browser)"})
+
+          BAD_WORDS = (
+              "low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon", "anime",
+              "chibi", "stylized", "toy", "lego", "mech", "robot", "gundam", "sci-fi",
+              "scifi", "alien", "zombie", "monster", "soccer", "football", "chair",
+              "sofa", "couch", "barber", "food", "cake", "mug", "cup", "vase", "chess",
+              "skybox", "hdri", "panorama", "stick", "baton", "sword", "fantasy", "medieval"
+          )
+
+          def pick_best_thumb(item):
+              imgs = item.get("thumbnails", {}).get("images", [])
+              if not imgs:
+                  return None
+              # Prefer width around 720..1024px for crisp contact sheets
+              imgs_sorted = sorted(imgs, key=lambda x: abs((x.get("width") or 0) - 720))
+              return imgs_sorted[0].get("url")
+
+          def sf_search(queries, categories=None, animated=None, min_faces=3000, max_faces=110000, limit=24, extra_bad=()):
+              seen = set()
+              found = []
+              all_bad = BAD_WORDS + tuple(extra_bad)
+              for q in queries:
+                  if len(found) >= limit:
+                      break
+                  params = {
+                      "type": "models",
+                      "q": q,
+                      "downloadable": "true",
+                      "sort_by": "-likeCount",
+                      "count": 24,
+                  }
+                  if categories:
+                      params["categories"] = categories
+                  if animated is True:
+                      params["animated"] = "true"
+                  try:
+                      r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                      if r.status_code == 429:
+                          time.sleep(6)
+                          r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                      if r.status_code != 200:
+                          continue
+                      for it in r.json().get("results", []):
+                          if len(found) >= limit:
+                              break
+                          uid = it.get("uid", "")
+                          if not uid or uid in seen:
+                              continue
+                          name = (it.get("name") or "").strip()
+                          tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                          blob = (name + " " + tags).lower()
+                          if any(b in blob for b in all_bad):
+                              continue
+                          fc = it.get("faceCount") or 0
+                          if fc < min_faces or fc > max_faces:
+                              continue
+                          thumb = pick_best_thumb(it)
+                          if not thumb:
+                              continue
+                          seen.add(uid)
+                          found.append({
+                              "source": "sketchfab",
+                              "uid": uid,
+                              "name": name[:36],
+                              "faces": fc,
+                              "animated": bool(it.get("animationCount", 0) or animated),
+                              "thumb_url": thumb,
+                              "viewer_url": it.get("viewerUrl", f"https://sketchfab.com/3d-models/{uid}"),
+                          })
+                  except Exception as ex:
+                      print(f"  [SEARCH-WARN] q='{q}': {ex}")
+                  time.sleep(0.35)
+              return found
+
+          def ph_scout_models(allowed_cats, limit=10):
+              res = []
+              try:
+                  cat = ph.get("https://api.polyhaven.com/assets?type=models", timeout=35).json()
+                  for aid, meta in sorted(cat.items()):
+                      if len(res) >= limit:
+                          break
+                      cats = " ".join(meta.get("categories", [])).lower()
+                      tags = " ".join(meta.get("tags", [])).lower()
+                      blob = (aid + " " + cats + " " + tags).lower()
+                      if any(b in blob for b in ("chair", "sofa", "couch", "table", "food", "kitchen", "office", "decor", "lamp", "vase", "mug", "cup", "statue", "chess")):
+                          continue
+                      if any(c in cats or c in blob for c in allowed_cats):
+                          res.append({
+                              "source": "polyhaven",
+                              "uid": aid,
+                              "name": (meta.get("name") or aid)[:36],
+                              "faces": 0,
+                              "animated": False,
+                              "thumb_url": f"https://cdn.polyhaven.com/asset_img/thumbs/{aid}.png?height=380",
+                              "viewer_url": f"https://polyhaven.com/a/{aid}",
+                          })
+              except Exception as ex:
+                  print(f"  [PH-WARN] {ex}")
+              return res
+
+          def render_approval_sheet(prefix_code, title, subtitle, items, out_jpg):
+              cols = 4
+              rows = max(1, (len(items) + cols - 1) // cols)
+              cw, ch = 480, 320
+              hdr_h = 96
+              sheet = Image.new("RGB", (cols * cw + (cols + 1) * 14, hdr_h + rows * (ch + 52) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sheet)
+              dr.text((18, 16), title, fill=(0, 229, 255))
+              dr.text((18, 48), subtitle, fill=(210, 220, 232))
+
+              catalog_out = []
+              for i, item in enumerate(items):
+                  num = f"{prefix_code}{i + 1:02d}"
+                  c = i % cols
+                  r = i // cols
+                  x = 14 + c * (cw + 14)
+                  y = hdr_h + r * (ch + 52)
+                  try:
+                      resp = requests.get(item["thumb_url"], timeout=25)
+                      im = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                      # Aspect-preserving letterbox into cw x ch
+                      im.thumbnail((cw, ch), Image.Resampling.LANCZOS)
+                      canvas = Image.new("RGB", (cw, ch), (20, 24, 30))
+                      canvas.paste(im, ((cw - im.width) // 2, (ch - im.height) // 2))
+                  except Exception:
+                      canvas = Image.new("RGB", (cw, ch), (45, 22, 22))
+                  sheet.paste(canvas, (x, y))
+
+                  # Bold high-contrast selection badge in top-left corner (#W01, #O01, #B01, #P01)
+                  dr.rectangle([x + 6, y + 6, x + 84, y + 38], fill=(0, 230, 118))
+                  dr.text((x + 16, y + 16), f"#{num}", fill=(8, 12, 16))
+
+                  # Source badge in top-right
+                  src_lbl = "POLYHAVEN CC0" if item["source"] == "polyhaven" else ("ANIMATED" if item["animated"] else "STATIC 3D")
+                  src_col = (0, 229, 255) if item["source"] == "polyhaven" else ((255, 193, 7) if item["animated"] else (180, 190, 205))
+                  dr.rectangle([x + cw - 116, y + 6, x + cw - 6, y + 32], fill=(10, 14, 20))
+                  dr.text((x + cw - 108, y + 13), src_lbl, fill=src_col)
+
+                  # Bottom caption bar with name + face count + UID prefix
+                  dr.rectangle([x, y + ch, x + cw, y + ch + 44], fill=(22, 27, 36))
+                  dr.text((x + 8, y + ch + 6), f"{item['name']}", fill=(245, 248, 252))
+                  fc_txt = f"{item['faces']:,} tris" if item["faces"] > 0 else "4K CC0 Scan"
+                  dr.text((x + 8, y + ch + 25), f"ID: {item['uid'][:14]}  |  {fc_txt}", fill=(165, 180, 198))
+
+                  entry = dict(item)
+                  entry["pick_code"] = num
+                  catalog_out.append(entry)
+
+              sheet.save(out_jpg, format="JPEG", quality=92, optimize=True)
+              print(f"SAVED {out_jpg.name}: {len(catalog_out)} candidates ({out_jpg.stat().st_size/1024:.0f} KB)")
+              return catalog_out
+
+          print("=== [1/4] Scouting Sheet W: Curated Animated FPS Weapons & Tactical Guns ===")
+          w_items = sf_search(
+              [
+                  "fps m4a1 reload hands", "fps ak47 hands animation", "fps sniper rifle hands",
+                  "fps smg mp5 animated hands", "fps shotgun reload hands", "fps pistol glock animated",
+                  "m4a1 tactical holographic rifle", "scar h assault rifle pbr", "pkm machine gun pbr",
+                  "awm sniper rifle scope"
+              ],
+              categories="weapons-military",
+              animated=True,
+              min_faces=4000,
+              max_faces=95000,
+              limit=16,
+              extra_bad=("tank", "plane", "ship", "helmet", "grenade", "knife", "bomb", "turret")
+          )
+          if len(w_items) < 24:
+              w_static = sf_search(
+                  ["m4a1 tactical rifle pbr", "ak74 tactical rifle pbr", "mp5 submachine gun pbr", "awm sniper rifle scope pbr", "benelli m4 shotgun pbr", "desert eagle pistol pbr"],
+                  categories="weapons-military",
+                  animated=None,
+                  min_faces=5000,
+                  max_faces=95000,
+                  limit=24 - len(w_items),
+                  extra_bad=("tank", "plane", "ship", "truck", "car", "helicopter", "turret")
+              )
+              seen_w = {x["uid"] for x in w_items}
+              w_items.extend([x for x in w_static if x["uid"] not in seen_w])
+          w_cat = render_approval_sheet(
+              "W",
+              "SHEET 1 — WEAPONS & FPP HANDS (Reply with #W numbers you approve!)",
+              "Strict category=weapons-military | Zero soccer balls, zero skyboxes — ONLY your picked #W numbers will enter the game!",
+              w_items[:24],
+              OUT / "01_scout_weapons_fpp.jpg"
+          )
+
+          print("=== [2/4] Scouting Sheet O: Curated Tactical Military Operators (Strict Character Category!) ===")
+          o_items = sf_search(
+              [
+                  "tactical soldier military", "special forces operator", "swat officer tactical",
+                  "army soldier combat rifle", "ghillie sniper soldier", "russian spetsnaz soldier",
+                  "us marine soldier combat", "pmc mercenary tactical", "gas mask soldier military"
+              ],
+              categories="characters-creatures",
+              animated=None,
+              min_faces=5000,
+              max_faces=110000,
+              limit=24,
+              extra_bad=("tank", "truck", "car", "gun", "rifle", "pistol", "helmet only", "vest only", "boot", "glove", "female", "anime", "cyborg", "skeleton", "knight", "roman", "viking")
+          )
+          o_cat = render_approval_sheet(
+              "O",
+              "SHEET 2 — TACTICAL OPERATORS (Reply with #O numbers you approve!)",
+              "Strict category=characters-creatures | Zero tanks, zero mechs, zero sticks — ONLY realistic soldiers you approve!",
+              o_items[:24],
+              OUT / "02_scout_operators.jpg"
+          )
+
+          print("=== [3/4] Scouting Sheet B: Curated Warzone / Rebirth Buildings & Architecture ===")
+          b_items = sf_search(
+              [
+                  "abandoned brick factory building", "old brick prison warehouse", "soviet apartment building",
+                  "corrugated metal hangar shed", "wooden farm barn rural", "abandoned brick farmhouse",
+                  "concrete military bunker", "industrial steel gantry bridge", "military watchtower steel",
+                  "destroyed ruined brick building", "industrial concrete building"
+              ],
+              categories="architecture",
+              animated=None,
+              min_faces=3000,
+              max_faces=115000,
+              limit=24,
+              extra_bad=("interior", "room", "furniture", "castle", "church", "temple", "cathedral", "palace", "tower eiffel", "skyscraper modern")
+          )
+          b_cat = render_approval_sheet(
+              "B",
+              "SHEET 3 — PRISON, QUARRY & FARMLAND BUILDINGS (Reply with #B numbers you approve!)",
+              "Strict category=architecture | Real multi-story brick buildings, sheds, barns, bunkers & factories — NO more plain boxes!",
+              b_items[:24],
+              OUT / "03_scout_buildings_landmarks.jpg"
+          )
+
+          print("=== [4/4] Scouting Sheet P: Curated Verdansk Vehicles, Trees, Fences & Tactical Cover ===")
+          p_veh = sf_search(
+              [
+                  "abandoned red city bus", "wrecked rusty sedan car", "military cargo truck ural",
+                  "armored military apc btr", "railway track concrete sleepers", "old wooden ranch fence",
+                  "concrete utility power pole", "shipping container rusty"
+              ],
+              categories="cars-vehicles",
+              animated=None,
+              min_faces=3000,
+              max_faces=90000,
+              limit=10,
+              extra_bad=("sports car", "ferrari", "lamborghini", "porsche", "f1", "racing", "futuristic", "spaceship")
+          )
+          p_trees = sf_search(
+              ["realistic silver birch tree", "realistic pine tree forest", "realistic oak deciduous tree", "realistic dry grass clump"],
+              categories="nature-plants",
+              animated=None,
+              min_faces=2500,
+              max_faces=85000,
+              limit=8,
+              extra_bad=("bonsai", "pot", "flower", "mushroom", "cactus", "crystal")
+          )
+          p_ph = ph_scout_models(["industrial", "barrier", "fortifications", "sandbag", "barrel", "crate", "boulder", "rock", "tree", "grass"], limit=6)
+          p_items = (p_veh + p_trees + p_ph)[:24]
+          p_cat = render_approval_sheet(
+              "P",
+              "SHEET 4 — VERDANSK VEHICLES, BIRCH/PINE TREES & COVER (Reply with #P numbers!)",
+              "Strict vehicle/nature/PolyHaven categories | Zero living-room chairs, zero barber chairs!",
+              p_items,
+              OUT / "04_scout_vehicles_trees_props.jpg"
+          )
+
+          full_catalog = {
+              "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "weapons": w_cat,
+              "operators": o_cat,
+              "buildings": b_cat,
+              "props_and_trees": p_cat,
+          }
+          (OUT / "scout_catalog.json").write_text(json.dumps(full_catalog, indent=2) + "\n", encoding="utf-8")
+          print(f"\nSCOUT COMPLETE: W={len(w_cat)} | O={len(o_cat)} | B={len(b_cat)} | P={len(p_cat)} candidates ready for visual approval!")
+          SCOUT_PY
+
+          TAG="visual-scout-sheet"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Visual Asset Approval Sheets (Scout #1)
+          Look at the 4 sheets below in Chrome and reply with the green **#W / #O / #B / #P** numbers you approve!
+
+          ### Sheet 1 — Weapons & FPP Hands (`#W01` – `#W24`)
+          ![Weapons](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet/01_scout_weapons_fpp.jpg)
+
+          ### Sheet 2 — Tactical Operators (`#O01` – `#O24`)
+          ![Operators](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet/02_scout_operators.jpg)
+
+          ### Sheet 3 — Prison, Quarry & Farmland Buildings (`#B01` – `#B24`)
+          ![Buildings](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet/03_scout_buildings_landmarks.jpg)
+
+          ### Sheet 4 — Vehicles, Birch/Pine Trees & Cover (`#P01` – `#P24`)
+          ![Props](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet/04_scout_vehicles_trees_props.jpg)
+          EOF
+          )
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/scout/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/scout/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Visual Scout #1 — Pick Your Approved #W / #O / #B / #P Models" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/scout
