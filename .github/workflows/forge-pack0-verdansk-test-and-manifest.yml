@@ -1,1 +1,184 @@
+name: "DropLine DLC Forge #0: Build & Publish Pack 0 (4K Verdansk Skybox + IBL + HD Smoke-Test) & Live dlc_manifest.json"
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  forge-pack0-verdansk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout DropLine-DLC
+        uses: actions/checkout@v4
+
+      - name: Install Python Imaging & Requests
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pillow requests
+
+      - name: Forge Pack 0 (Real 4K Poly Haven Verdansk Skybox, Probes & 4K World PBR Overlay) + Publish Manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pack0_stage/aaa/01_HDRI /tmp/pack0_stage/aaa/02_PBR_Array /tmp/pack0_stage/aaa/02_PBR_World /tmp/pack0_out
+
+          python3 -u - << 'FORGE_P0_PY'
+          import hashlib, io, json, os, zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image
+
+          HDR = {"User-Agent": "DropLine-DLC-Forge/1.2 (https://github.com/Abhi-docha/DropLine-DLC; mobile fps asset builder)"}
+          STAGE = Path("/tmp/pack0_stage")
+          OUT = Path("/tmp/pack0_out")
+
+          def ph_get(url):
+              r = requests.get(url, headers=HDR, timeout=45)
+              r.raise_for_status()
+              return r
+
+          def download_polyhaven_hdri_jpg(asset_id, dest_path, target_w=4096, q=92):
+              files = ph_get(f"https://api.polyhaven.com/files/{asset_id}").json()
+              tonemapped = files.get("tonemapped", {})
+              url = tonemapped.get("url")
+              if not url:
+                  for res in ("4k", "2k"):
+                      if res in files.get("hdri", {}) and "jpg" in files["hdri"][res]:
+                          url = files["hdri"][res]["jpg"]["url"]
+                          break
+              if not url:
+                  return False
+              raw = ph_get(url).content
+              im = Image.open(io.BytesIO(raw)).convert("RGB")
+              if im.width > target_w:
+                  nh = max(1, int(im.height * (target_w / im.width)))
+                  im = im.resize((target_w, nh), Image.Resampling.LANCZOS)
+              dest_path.parent.mkdir(parents=True, exist_ok=True)
+              im.save(dest_path, format="JPEG", quality=q, optimize=True)
+              print(f"  [4K-HDRI] {asset_id} -> {dest_path.name} ({im.width}x{im.height}, {dest_path.stat().st_size/1024:.0f} KB)")
+              return True
+
+          def download_polyhaven_tex_4k(asset_id, dest_path, target_dim=2048, q=92):
+              files = ph_get(f"https://api.polyhaven.com/files/{asset_id}").json()
+              diff = files.get("Diffuse", {}) or files.get("diffuse", {})
+              url = None
+              for res in ("4k", "2k", "1k"):
+                  if res in diff:
+                      for fmt in ("jpg", "png"):
+                          if fmt in diff[res]:
+                              url = diff[res][fmt]["url"]
+                              break
+                  if url:
+                      break
+              if not url:
+                  return False
+              raw = ph_get(url).content
+              im = Image.open(io.BytesIO(raw)).convert("RGB")
+              if max(im.width, im.height) > target_dim:
+                  im.thumbnail((target_dim, target_dim), Image.Resampling.LANCZOS)
+              dest_path.parent.mkdir(parents=True, exist_ok=True)
+              im.save(dest_path, format="JPEG", quality=q, optimize=True)
+              print(f"  [HD-PBR] {asset_id} -> {dest_path.name} ({im.width}x{im.height}, {dest_path.stat().st_size/1024:.0f} KB)")
+              return True
+
+          sky_candidates = [
+              ("kloofendal_48d_partly_cloudy_puresky", STAGE / "aaa/01_HDRI/sky_verdansk_4k.jpg", 4096),
+              ("kloofendal_48d_partly_cloudy_puresky", STAGE / "aaa/01_HDRI/sky_day.jpg", 4096),
+              ("industrial_sunset_puresky", STAGE / "aaa/01_HDRI/sky_sunset.jpg", 4096),
+              ("overcast_soil_puresky", STAGE / "aaa/01_HDRI/sky_overcast.jpg", 4096),
+              ("kloofendal_48d_partly_cloudy_puresky", STAGE / "aaa/02_PBR_Array/probe_outdoor_sunny.jpg", 1024),
+              ("industrial_sunset_puresky", STAGE / "aaa/02_PBR_Array/probe_sunset.jpg", 1024),
+          ]
+          for aid, dst, w in sky_candidates:
+              try:
+                  download_polyhaven_hdri_jpg(aid, dst, target_w=w, q=93)
+              except Exception as ex:
+                  print(f"  [WARN] HDRI {aid}: {ex}")
+
+          tex_candidates = [
+              ("red_brick", STAGE / "aaa/02_PBR_World/verdansk_brick_diff_4k.jpg", 2048),
+              ("asphalt_02", STAGE / "aaa/02_PBR_World/verdansk_asphalt_road_diff_4k.jpg", 2048),
+              ("coast_land_rocks_01", STAGE / "aaa/02_PBR_World/verdansk_rock_cliff_diff_4k.jpg", 2048),
+              ("dry_meadow_grass", STAGE / "aaa/02_PBR_World/verdansk_grass_diff_4k.jpg", 2048),
+              ("concrete_wall_008", STAGE / "aaa/02_PBR_World/verdansk_concrete_diff_4k.jpg", 2048),
+              ("weathered_brown_planks", STAGE / "aaa/02_PBR_World/verdansk_wood_plank_diff_4k.jpg", 2048),
+              ("corrugated_iron", STAGE / "aaa/02_PBR_World/verdansk_metal_corr_diff_4k.jpg", 2048),
+              ("roof_slates_02", STAGE / "aaa/02_PBR_World/verdansk_roof_tile_diff_4k.jpg", 2048),
+          ]
+          for aid, dst, dim in tex_candidates:
+              try:
+                  download_polyhaven_tex_4k(aid, dst, target_dim=dim, q=92)
+              except Exception as ex:
+                  print(f"  [WARN] Tex {aid}: {ex}")
+
+          zip_path = OUT / "pack0_verdansk_lighting_part01.zip"
+          staged_files = sorted(p for p in STAGE.rglob("*") if p.is_file())
+          assert len(staged_files) >= 4, f"Too few Pack 0 assets staged: {len(staged_files)}"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+              for fp in staged_files:
+                  rel = fp.relative_to(STAGE).as_posix()
+                  zf.write(fp, rel)
+
+          sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          sz = zip_path.stat().st_size
+          print(f"BUILT {zip_path.name}: {sz / 1048576:.2f} MB | {len(staged_files)} files | SHA256={sha}")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          p0_url = f"https://github.com/{repo}/releases/download/pack0-verdansk-test/{zip_path.name}"
+
+          manifest = {
+              "schemaVersion": 1,
+              "cdn": "github-releases-public",
+              "repo": repo,
+              "attribution": "CC0 4K/8K HDRIs & PBR Scans powered by Poly Haven (polyhaven.com) & ambientCG",
+              "packs": [
+                  {
+                      "id": "pack0_verdansk_test",
+                      "title": "Pack 0 • Verdansk 4K Skybox & HD Lighting Test",
+                      "category": "QUICK TEST",
+                      "description": "Real 4K Poly Haven Verdansk golden-hour skyboxes, sunlit IBL probes & 2K/4K brick/asphalt/grass world textures. Download first to verify live DLC!",
+                      "totalBytes": sz,
+                      "minRamGb": 3,
+                      "availableOnline": True,
+                      "accentHex": "00E676",
+                      "parts": [
+                          {
+                              "filename": zip_path.name,
+                              "url": p0_url,
+                              "sizeBytes": sz,
+                              "sha256": sha
+                          }
+                      ]
+                  }
+              ]
+          }
+          man_path = OUT / "dlc_manifest.json"
+          man_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"WROTE {man_path} -> {p0_url}")
+          FORGE_P0_PY
+
+          P0_TAG="pack0-verdansk-test"
+          if gh release view "$P0_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$P0_TAG" /tmp/pack0_out/pack0_verdansk_lighting_part01.zip -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$P0_TAG" /tmp/pack0_out/pack0_verdansk_lighting_part01.zip \
+              -R "$GITHUB_REPOSITORY" \
+              --title "Pack 0 — Verdansk 4K Skybox & HD Lighting Smoke-Test" \
+              --notes "Public CDN release for DropLine v1.2.0+ In-Game DLC Download Center."
+          fi
+
+          MAN_TAG="dlc-manifest"
+          if gh release view "$MAN_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$MAN_TAG" /tmp/pack0_out/dlc_manifest.json -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$MAN_TAG" /tmp/pack0_out/dlc_manifest.json \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Live 20GB DLC Catalog Manifest" \
+              --notes "Live dlc_manifest.json consumed by DropLine v1.2.0+ In-Game Download Center."
+          fi
+          rm -rf /tmp/pack0_stage /tmp/pack0_out
