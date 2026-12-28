@@ -592,7 +592,7 @@ jobs:
           publish_release "pack5-4k-operators-mocap" "Pack 5 — 16 Elite 4K Tactical Military Operators" /tmp/forge2/out/pack5_4k_operators_mocap_part*.zip
           publish_release "dlc-manifest" "DropLine Live 20GB DLC Catalog Manifest" /tmp/forge2/out/dlc_manifest.json
 
-      - name: Cache-Proof Cloud Self-Test (Verifies ALL Live Packs: Pack 0, 1, 2, 4, 5 + HTTP 206 Range Resume!)
+      - name: "Cache-Proof Cloud Self-Test (Verifies ALL Live Packs 0, 1, 2, 4, 5 + HTTP 206 Range Resume)"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
