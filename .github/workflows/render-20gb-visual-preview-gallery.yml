@@ -1,0 +1,643 @@
+name: "DropLine CLOUD VISUAL PREVIEW GALLERY: Render 6 Real HD Images From Live 20GB DLC Assets (4K ASTC Biomes + 3D Weapons + 24 Operators + Verdansk Scenes — 0 MB Phone Data)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  render-20gb-preview-gallery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow, ARM ASTC Encoder v5.7.1 & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          mkdir -p /tmp/tools /tmp/vis/assets /tmp/vis/astc_png /tmp/vis/renders /tmp/vis/gallery
+
+          # 1. ARM ASTC Encoder v5.7.1 (to decode real 4K ASTC 4x4 .apbr layers!)
+          curl -fsSL "https://github.com/ARM-software/astc-encoder/releases/download/5.7.1/astcenc-5.7.1-linux-x64.zip" -o /tmp/tools/astcenc.zip
+          unzip -qo /tmp/tools/astcenc.zip -d /tmp/tools/astcenc_bin
+          ASTC_BIN=$(find /tmp/tools/astcenc_bin -type f \( -name "astcenc-avx2" -o -name "astcenc-sse4.1" \) | sort | head -n 1)
+          chmod +x "$ASTC_BIN"
+          cp "$ASTC_BIN" /tmp/astcenc_exe
+          /tmp/astcenc_exe -help | head -n 2
+
+          # 2. Official Headless Blender 4.2 LTS (Cycles CPU + OpenImageDenoise + glTF2, zero GPU needed!)
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          # Ensure headless runtime libs for Blender binary
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Pull Live 20GB Assets on Datacenter Fiber & Decode Real 4K ASTC 4x4 Biome Layers"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'EXTRACT_PREVIEW_PY'
+          import json
+          import os
+          import struct
+          import subprocess
+          import zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          ASTC_EXE = "/tmp/astcenc_exe"
+          ASSETS_DIR = Path("/tmp/vis/assets")
+          ASTC_PNG = Path("/tmp/vis/astc_png")
+          GALLERY = Path("/tmp/vis/gallery")
+          ZIPS = Path("/tmp/vis/zips")
+          ZIPS.mkdir(parents=True, exist_ok=True)
+
+          # Download authoritative live dlc_manifest.json
+          subprocess.run(
+              ["gh", "release", "download", "dlc-manifest", "-R", REPO, "-p", "dlc_manifest.json", "-D", "/tmp/vis", "--clobber"],
+              check=True
+          )
+          manifest = json.loads(Path("/tmp/vis/dlc_manifest.json").read_text(encoding="utf-8"))
+          packs_by_id = {p["id"]: p for p in manifest.get("packs", [])}
+          total_gb = sum(p.get("totalBytes", 0) for p in manifest.get("packs", [])) / (1024.0 ** 3)
+          print(f"Live manifest loaded: {len(packs_by_id)} packs | {total_gb:.2f} GB total")
+
+          def download_file(url, dest):
+              with requests.get(url, stream=True, timeout=240, allow_redirects=True) as r:
+                  r.raise_for_status()
+                  with open(dest, "wb") as f:
+                      for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
+                          if ch:
+                              f.write(ch)
+
+          def decode_apbr_layer(apbr_path, layer_idx, out_png):
+              with open(apbr_path, "rb") as f:
+                  hdr = f.read(32)
+                  magic, ver, bw, bh, layers, mips, gl_fmt, _ = struct.unpack("<4sIIIIIII", hdr)
+                  assert magic == b"APBR", f"Bad APBR magic in {apbr_path}"
+                  block_dim = 4 if gl_fmt == 0x93B0 else 8
+                  if ver == 2:
+                      layer_bytes, = struct.unpack("<I", f.read(4))
+                      f.seek(32 + 4 + layer_idx * layer_bytes)
+                      raw_blocks = f.read(layer_bytes)
+                  else:
+                      mip0_total, = struct.unpack("<I", f.read(4))
+                      layer_bytes = mip0_total // layers
+                      f.seek(32 + 4 + layer_idx * layer_bytes)
+                      raw_blocks = f.read(layer_bytes)
+              astc_hdr = struct.pack(
+                  "<4sBBBBBBBBBBBB",
+                  b"\x13\xab\xa1\x5c",
+                  block_dim, block_dim, 1,
+                  bw & 0xFF, (bw >> 8) & 0xFF, (bw >> 16) & 0xFF,
+                  bh & 0xFF, (bh >> 8) & 0xFF, (bh >> 16) & 0xFF,
+                  1, 0, 0
+              )
+              astc_tmp = out_png.with_suffix(".astc")
+              astc_tmp.write_bytes(astc_hdr + raw_blocks)
+              subprocess.run([ASTC_EXE, "-dl", str(astc_tmp), str(out_png), "-j", "4", "-silent"], check=True)
+              astc_tmp.unlink(missing_ok=True)
+              return bw, bh, block_dim
+
+          # 1. Decode REAL 4K ASTC 4x4 Samples from all 6 Biomes (delete huge ZIP/APBR right after each!)
+          BIOME_JOBS = [
+              ("pack1a_biome_urban_4k",    "urban",     [(3, "Urban Asphalt"), (5, "Urban Brick"), (4, "Urban Concrete")]),
+              ("pack1b_biome_prison_4k",   "prison",    [(5, "Prison Red Brick"), (0, "Prison Hill Grass"), (3, "Prison Road Asphalt")]),
+              ("pack1c_biome_quarry_4k",   "quarry",    [(5, "Quarry Factory Brick"), (7, "Quarry Rusty Steel"), (16, "Quarry Cobble")]),
+              ("pack1d_biome_farmland_4k", "farmland",  [(6, "Farmland Barn Wood"), (0, "Farmland Meadow"), (3, "Farmland Dirt Trail")]),
+              ("pack6_expansion_maps",     "warehouse", [(4, "Warehouse Concrete"), (7, "Warehouse Corrugated"), (5, "Warehouse Brick")]),
+              ("pack1e_biome_coastal_4k",  "coastal",   [(1, "Coastal Cliff Rock"), (2, "Coastal Sand"), (9, "Coastal Stucco")]),
+          ]
+
+          decoded_tiles = []
+          for pid, bname, layer_list in BIOME_JOBS:
+              pk = packs_by_id.get(pid)
+              if not pk:
+                  continue
+              for part in pk.get("parts", []):
+                  zp = ZIPS / part["filename"]
+                  print(f"Downloading {part['filename']} ({part['sizeBytes']/1048576:.1f} MB)...")
+                  download_file(part["url"], zp)
+                  with zipfile.ZipFile(zp, "r") as zf:
+                      for fn in zf.namelist():
+                          if fn.endswith("albedo_4096_astc4x4.apbr"):
+                              ap_tmp = Path("/tmp/vis/tmp_alb.apbr")
+                              ap_tmp.write_bytes(zf.read(fn))
+                              for l_idx, l_title in layer_list:
+                                  out_p = ASTC_PNG / f"{bname}_L{l_idx:02d}.png"
+                                  bw, bh, bd = decode_apbr_layer(ap_tmp, l_idx, out_p)
+                                  print(f"  [DECODED-4K-ASTC] {bname} L{l_idx:02d} ({l_title}) -> {bw}x{bh} ASTC {bd}x{bd}")
+                                  decoded_tiles.append((out_p, f"{l_title} ({bw}px ASTC {bd}x{bd})"))
+                              ap_tmp.unlink(missing_ok=True)
+                          elif fn.endswith(".jpg") and "01_HDRI" in fn:
+                              dst = ASSETS_DIR / fn
+                              dst.parent.mkdir(parents=True, exist_ok=True)
+                              dst.write_bytes(zf.read(fn))
+                          elif fn.endswith(".glb"):
+                              dst = ASSETS_DIR / fn
+                              dst.parent.mkdir(parents=True, exist_ok=True)
+                              dst.write_bytes(zf.read(fn))
+                  zp.unlink(missing_ok=True)
+
+          # 2. Extract GLBs from Pack 2 (Weapons), Pack 3 (Verdansk Landmarks), Pack 4 (Foliage), Pack 5 (Operators), Pack 8 (Clutter)
+          for pid in ("pack2_4k_weapons_rigs", "pack3_verdansk_photogrammetry", "pack4_birch_pine_foliage", "pack5_4k_operators_mocap", "pack8_verdansk_urban_clutter_4k"):
+              pk = packs_by_id.get(pid)
+              if not pk:
+                  continue
+              for part in pk.get("parts", []):
+                  # For 2-part ASTC+GLB packs (Pack 4 & Pack 8), GLBs live in part02; for 1-part packs (Pack 2/3/5), part01!
+                  if pid in ("pack4_birch_pine_foliage", "pack8_verdansk_urban_clutter_4k") and part["filename"].endswith("part01.zip"):
+                      continue
+                  zp = ZIPS / part["filename"]
+                  print(f"Downloading GLBs from {part['filename']} ({part['sizeBytes']/1048576:.1f} MB)...")
+                  download_file(part["url"], zp)
+                  with zipfile.ZipFile(zp, "r") as zf:
+                      for fn in zf.namelist():
+                          if fn.endswith(".glb"):
+                              dst = ASSETS_DIR / fn
+                              dst.parent.mkdir(parents=True, exist_ok=True)
+                              dst.write_bytes(zf.read(fn))
+                  zp.unlink(missing_ok=True)
+
+          # 3. Build Image #04: Real 4K ASTC 4x4 Decoded Biome Close-Up Proof Sheet (6x3 Grid!)
+          print("\n=== Building Image 04: Real 4K ASTC 4x4 Decoded Texture Proof-Sheet ===")
+          COLS, ROWS = 6, 3
+          TW, TH = 420, 420
+          HDR_H = 110
+          sheet = Image.new("RGB", (COLS * TW + (COLS + 1) * 14, HDR_H + ROWS * (TH + 36) + 20), (14, 17, 22))
+          draw = ImageDraw.Draw(sheet)
+          draw.text((20, 18), f"DROPLINE v1.3.1 — REAL DECODED 4096x4096 HARDWARE ASTC 4x4 BIOME TEXTURES ({total_gb:.2f} GB LIVE LIBRARY)", fill=(0, 229, 255))
+          draw.text((20, 52), "Every tile below is decoded straight from your live .apbr GPU arrays (1:1 crisp close-up crop + full tile overview) across all 6 Biomes!", fill=(210, 220, 232))
+
+          for i, (tp, label) in enumerate(decoded_tiles[:COLS * ROWS]):
+              c = i % COLS
+              r = i // COLS
+              x = 14 + c * (TW + 14)
+              y = HDR_H + r * (TH + 36)
+              im = Image.open(tp).convert("RGB")
+              # Left half = Full 4K tile view; Right half = 1:1 raw 4K pixel zoom crop showing mortar/gravel sharpness!
+              full_half = im.resize((TW, TH), Image.Resampling.LANCZOS).crop((0, 0, TW // 2, TH))
+              cx0 = max(0, im.width // 2 - TW // 4)
+              cy0 = max(0, im.height // 2 - TH // 2)
+              zoom_half = im.crop((cx0, cy0, cx0 + TW // 2, cy0 + TH))
+              tile = Image.new("RGB", (TW, TH))
+              tile.paste(full_half, (0, 0))
+              tile.paste(zoom_half, (TW // 2, 0))
+              td = ImageDraw.Draw(tile)
+              td.line([(TW // 2, 0), (TW // 2, TH)], fill=(0, 229, 255), width=2)
+              td.rectangle([6, 6, 86, 26], fill=(0, 0, 0))
+              td.text((12, 10), "FULL 4K", fill=(255, 255, 255))
+              td.rectangle([TW // 2 + 6, 6, TW // 2 + 106, 26], fill=(0, 0, 0))
+              td.text((TW // 2 + 12, 10), "1:1 PIXEL ZOOM", fill=(0, 230, 118))
+              sheet.paste(tile, (x, y))
+              draw.rectangle([x, y + TH, x + TW, y + TH + 28], fill=(22, 27, 34))
+              draw.text((x + 8, y + TH + 8), label[:46], fill=(240, 245, 250))
+
+          out_sheet = GALLERY / "04_4k_astc_biomes_closeup_grid.jpg"
+          sheet.save(out_sheet, format="JPEG", quality=93, optimize=True)
+          print(f"SAVED {out_sheet.name} ({out_sheet.stat().st_size/1024:.0f} KB)")
+
+          # Print inventory of extracted GLBs for Blender stage
+          glbs = sorted(ASSETS_DIR.rglob("*.glb"))
+          print(f"Total real .glb models extracted for Blender 3D rendering: {len(glbs)}")
+          EXTRACT_PREVIEW_PY
+
+      - name: "Render 3 Full-HD Warzone Scenes + 2 Real 3D Asset Showcases in Headless Blender 4.2 Cycles"
+        run: |
+          set -euo pipefail
+          cat << 'BLENDER_PY' > /tmp/vis/render_all.py
+          import math
+          import os
+          import sys
+          from pathlib import Path
+          import bpy
+          from mathutils import Vector
+
+          ASSETS = Path("/tmp/vis/assets")
+          ASTC_PNG = Path("/tmp/vis/astc_png")
+          RENDERS = Path("/tmp/vis/renders")
+          GALLERY = Path("/tmp/vis/gallery")
+          RENDERS.mkdir(parents=True, exist_ok=True)
+          GALLERY.mkdir(parents=True, exist_ok=True)
+
+          def reset_scene(w=1280, h=720, samples=20):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = samples
+              sc.cycles.use_denoising = True
+              sc.cycles.max_bounces = 4
+              sc.cycles.diffuse_bounces = 2
+              sc.cycles.glossy_bounces = 2
+              sc.render.resolution_x = w
+              sc.render.resolution_y = h
+              sc.render.resolution_percentage = 100
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 93
+              sc.view_settings.view_transform = "AgX" if "AgX" in [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items] else "Filmic"
+              sc.view_settings.exposure = 0.15
+              return sc
+
+          def set_world_hdri(sc, hdri_path=None, strength=1.15, fallback_rgb=(0.45, 0.62, 0.85)):
+              world = bpy.data.worlds.new("World")
+              sc.world = world
+              world.use_nodes = True
+              nt = world.node_tree
+              nt.nodes.clear()
+              out = nt.nodes.new("ShaderNodeOutputWorld")
+              bg = nt.nodes.new("ShaderNodeBackground")
+              bg.inputs["Strength"].default_value = strength
+              nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+              if hdri_path and Path(hdri_path).is_file():
+                  env = nt.nodes.new("ShaderNodeTexEnvironment")
+                  env.image = bpy.data.images.load(str(hdri_path))
+                  nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+              else:
+                  bg.inputs["Color"].default_value = (*fallback_rgb, 1.0)
+
+          def add_sun(energy=4.5, color=(1.0, 0.93, 0.82), rot_deg=(42, 0, 35)):
+              ld = bpy.data.lights.new("Sun", type="SUN")
+              ld.energy = energy
+              ld.color = color
+              ld.angle = math.radians(1.5)
+              lo = bpy.data.objects.new("Sun", ld)
+              bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+              return lo
+
+          def make_tex_mat(name, img_path, scale_uv=1.0, rough=0.78, fallback_rgb=(0.5, 0.5, 0.5)):
+              mat = bpy.data.materials.new(name)
+              mat.use_nodes = True
+              nt = mat.node_tree
+              bsdf = nt.nodes.get("Principled BSDF")
+              bsdf.inputs["Roughness"].default_value = rough
+              if img_path and Path(img_path).is_file():
+                  tc = nt.nodes.new("ShaderNodeTexCoord")
+                  mp = nt.nodes.new("ShaderNodeMapping")
+                  mp.inputs["Scale"].default_value = (scale_uv, scale_uv, 1.0)
+                  tex = nt.nodes.new("ShaderNodeTexImage")
+                  tex.image = bpy.data.images.load(str(img_path))
+                  nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+                  nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
+                  nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+              else:
+                  bsdf.inputs["Base Color"].default_value = (*fallback_rgb, 1.0)
+              return mat
+
+          def import_glb_normalized(glb_path, target_max_dim=1.0, location=(0, 0, 0), yaw_deg=0.0):
+              if not glb_path or not Path(glb_path).is_file():
+                  return None, 0
+              before = set(bpy.context.scene.objects)
+              try:
+                  bpy.ops.import_scene.gltf(filepath=str(glb_path))
+              except Exception as ex:
+                  print(f"  [GLB-SKIP] {glb_path.name}: {ex}")
+                  return None, 0
+              added = [o for o in bpy.context.scene.objects if o not in before]
+              meshes = [o for o in added if o.type == "MESH"]
+              if not meshes:
+                  for o in added:
+                      bpy.data.objects.remove(o, do_unlink=True)
+                  return None, 0
+
+              # Count triangles
+              tris = 0
+              for m in meshes:
+                  for poly in m.data.polygons:
+                      tris += max(1, len(poly.vertices) - 2)
+
+              bpy.context.view_layer.update()
+              min_v = Vector((1e9, 1e9, 1e9))
+              max_v = Vector((-1e9, -1e9, -1e9))
+              for m in meshes:
+                  for corner in m.bound_box:
+                      wco = m.matrix_world @ Vector(corner)
+                      min_v.x = min(min_v.x, wco.x); min_v.y = min(min_v.y, wco.y); min_v.z = min(min_v.z, wco.z)
+                      max_v.x = max(max_v.x, wco.x); max_v.y = max(max_v.y, wco.y); max_v.z = max(max_v.z, wco.z)
+              size = max_v - min_v
+              max_dim = max(size.x, size.y, size.z, 1e-4)
+              sc_f = target_max_dim / max_dim
+              cx = (min_v.x + max_v.x) * 0.5
+              cy = (min_v.y + max_v.y) * 0.5
+              bz = min_v.z
+
+              root = bpy.data.objects.new(f"root_{glb_path.stem}", None)
+              bpy.context.collection.objects.link(root)
+              top_added = [o for o in added if o.parent is None]
+              for o in top_added:
+                  o.parent = root
+              root.scale = (sc_f, sc_f, sc_f)
+              bpy.context.view_layer.update()
+              root.location = (location[0] - cx * sc_f, location[1] - cy * sc_f, location[2] - bz * sc_f)
+              root.rotation_euler = (0.0, 0.0, math.radians(yaw_deg))
+              return root, tris
+
+          def add_camera_aimed(sc, loc, target, lens=32.0):
+              cd = bpy.data.cameras.new("Cam")
+              cd.lens = lens
+              cd.clip_end = 500.0
+              co = bpy.data.objects.new("Cam", cd)
+              bpy.context.collection.objects.link(co)
+              co.location = Vector(loc)
+              direction = Vector(target) - Vector(loc)
+              co.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+              sc.camera = co
+              return co
+
+          def add_textured_box(name, loc, scale_xyz, mat):
+              bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
+              obj = bpy.context.active_object
+              obj.name = name
+              obj.scale = scale_xyz
+              obj.data.materials.append(mat)
+              return obj
+
+          def find_first(*rel_paths):
+              for rp in rel_paths:
+                  p = ASSETS / rp
+                  if p.is_file():
+                      return p
+              return None
+
+          # ====================================================================
+          # RENDER 1: PRISON HILL (REBIRTH ISLAND) FULL-HD 3D SCENE!
+          # ====================================================================
+          print("=== [BLENDER 1/5] Rendering Live Scene 01: Prison Hill (Rebirth Island) ===")
+          sc = reset_scene(1600, 900, samples=24)
+          set_world_hdri(sc, find_first("aaa/01_HDRI/sky_prison_8k.jpg", "aaa/01_HDRI/sky_urban_8k.jpg", "aaa/01_HDRI/sky_verdansk_4k.jpg"), strength=1.2)
+          add_sun(energy=5.0, color=(1.0, 0.94, 0.84), rot_deg=(38, 12, 32))
+
+          mat_grass = make_tex_mat("PrisonGrass", ASTC_PNG / "prison_L00.png", scale_uv=18.0, rough=0.88)
+          mat_road = make_tex_mat("PrisonRoad", ASTC_PNG / "prison_L03.png", scale_uv=10.0, rough=0.72)
+          mat_brick = make_tex_mat("PrisonBrick", ASTC_PNG / "prison_L05.png", scale_uv=4.0, rough=0.84)
+          mat_conc = make_tex_mat("UrbanConc", ASTC_PNG / "urban_L04.png", scale_uv=4.0, rough=0.82)
+
+          add_textured_box("Ground", (0, 0, -0.25), (140, 140, 0.5), mat_grass)
+          add_textured_box("AsphaltRoad", (0, 6, 0.04), (120, 11, 0.08), mat_road)
+          add_textured_box("HillTerrace", (-16, 22, 1.5), (30, 22, 3.0), mat_conc)
+          add_textured_box("PrisonFacade", (-16, 24, 6.2), (24, 14, 6.5), mat_brick)
+
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/prison_hill/prison_cellblock_4k.glb"), 24.0, (-16, 23, 3.0), 15)
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/prison_hill/corrugated_shed_4k.glb"), 11.0, (14, 15, 0.0), -20)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_armored_apc_4k.glb", "aaa/11_Apex_Photogrammetry/arch_wrecked_car.glb"), 6.4, (-6, 8, 0.0), 25)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_city_bus_4k.glb"), 10.0, (10, 4, 0.0), -12)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_utility_pole_4k.glb"), 8.5, (-12, 0.5, 0.0), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_utility_pole_4k.glb"), 8.5, (14, 0.5, 0.0), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/scan_road_barrier.glb", "aaa/11_Apex_Photogrammetry/arch_jersey_barrier.glb"), 2.4, (-1.5, 1.5, 0.0), 15)
+          import_glb_normalized(find_first("aaa/06_World_Props_Vehicles/foliage_birch_hd.glb", "aaa/06_World_Props_Vehicles/foliage_palm.glb"), 9.0, (-22, 11, 0.0), 30)
+          import_glb_normalized(find_first("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb", "aaa/06_World_Props_Vehicles/foliage_palm.glb"), 10.0, (20, 22, 0.0), 75)
+          import_glb_normalized(find_first("aaa/03_Soldier_Mocap/operators/op_01_specops_4k.glb", "aaa/03_Soldier_Mocap/operators/op_03_ranger_4k.glb"), 1.85, (-2.5, 6.2, 0.0), 170)
+
+          add_camera_aimed(sc, loc=(0.5, -10.5, 2.3), target=(-3.0, 16.0, 3.6), lens=28.0)
+          sc.render.filepath = str(GALLERY / "01_live_scene_prison_hill.jpg")
+          bpy.ops.render.render(write_still=True)
+
+          # ====================================================================
+          # RENDER 2: QUARRY RAIL YARD (VERDANSK) FULL-HD 3D SCENE!
+          # ====================================================================
+          print("=== [BLENDER 2/5] Rendering Live Scene 02: Quarry Rail Yard (Verdansk) ===")
+          sc = reset_scene(1600, 900, samples=24)
+          set_world_hdri(sc, find_first("aaa/01_HDRI/sky_quarry_8k.jpg", "aaa/01_HDRI/sky_urban_8k.jpg"), strength=1.1)
+          add_sun(energy=5.2, color=(1.0, 0.89, 0.72), rot_deg=(35, -18, 48))
+
+          mat_q_cob = make_tex_mat("QuarryCobble", ASTC_PNG / "quarry_L16.png", scale_uv=16.0, rough=0.85)
+          mat_q_brk = make_tex_mat("QuarryBrick", ASTC_PNG / "quarry_L05.png", scale_uv=5.0, rough=0.84)
+          mat_q_stl = make_tex_mat("QuarrySteel", ASTC_PNG / "quarry_L07.png", scale_uv=4.0, rough=0.62)
+
+          add_textured_box("QGround", (0, 0, -0.25), (140, 140, 0.5), mat_q_cob)
+          add_textured_box("FactoryL", (-16, 16, 4.5), (12, 38, 9.0), mat_q_brk)
+          add_textured_box("FactoryR", (16, 16, 4.5), (12, 38, 9.0), mat_q_brk)
+          add_textured_box("GantryBridge", (0, 18, 5.2), (22, 3.5, 0.8), mat_q_stl)
+
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/quarry_railyard/brick_factory_4k.glb"), 22.0, (-15, 18, 0.0), 90)
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/quarry_railyard/steel_gantry_4k.glb"), 18.0, (0, 18, 3.8), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_railway_track_4k.glb"), 14.0, (0, 8, 0.02), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_railway_track_4k.glb"), 14.0, (0, 22, 0.02), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/wh_shipping_container.glb"), 6.2, (-7, 6, 0.0), 8)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/wh_forklift.glb"), 3.2, (6.5, 5, 0.0), -35)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_military_truck_4k.glb"), 7.2, (7.5, 15, 0.0), 170)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/scan_barrel.glb"), 1.2, (-4.5, 2.0, 0.0), 0)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/scan_crate.glb"), 1.5, (-3.0, 2.2, 0.0), 25)
+          import_glb_normalized(find_first("aaa/03_Soldier_Mocap/operators/op_05_spetsnaz_4k.glb", "aaa/03_Soldier_Mocap/operators/op_02_swat_4k.glb"), 1.85, (1.5, 9.5, 0.0), 190)
+
+          add_camera_aimed(sc, loc=(0.2, -9.0, 2.1), target=(0.0, 18.0, 3.4), lens=28.0)
+          sc.render.filepath = str(GALLERY / "02_live_scene_quarry_railyard.jpg")
+          bpy.ops.render.render(write_still=True)
+
+          # ====================================================================
+          # RENDER 3: FARMLAND COMPOUND (VERDANSK) FULL-HD 3D SCENE!
+          # ====================================================================
+          print("=== [BLENDER 3/5] Rendering Live Scene 03: Farmland Compound (Verdansk) ===")
+          sc = reset_scene(1600, 900, samples=24)
+          set_world_hdri(sc, find_first("aaa/01_HDRI/sky_farmland_8k.jpg", "aaa/01_HDRI/sky_urban_8k.jpg"), strength=1.15)
+          add_sun(energy=5.2, color=(1.0, 0.90, 0.74), rot_deg=(30, 15, 55))
+
+          mat_f_grs = make_tex_mat("FarmGrass", ASTC_PNG / "farmland_L00.png", scale_uv=18.0, rough=0.88)
+          mat_f_drt = make_tex_mat("FarmDirt", ASTC_PNG / "farmland_L03.png", scale_uv=10.0, rough=0.86)
+          mat_f_wd  = make_tex_mat("FarmWood", ASTC_PNG / "farmland_L06.png", scale_uv=4.0, rough=0.82)
+
+          add_textured_box("FGround", (0, 0, -0.25), (140, 140, 0.5), mat_f_grs)
+          add_textured_box("DirtPath", (0, 10, 0.03), (10, 80, 0.06), mat_f_drt)
+
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/farmland_compound/wood_barn_4k.glb"), 16.0, (-12, 16, 0.0), 75)
+          import_glb_normalized(find_first("aaa/12_Expansion_Maps/farmland_compound/brick_cottage_4k.glb"), 14.0, (14, 15, 0.0), -100)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_watchtower_4k.glb"), 11.0, (12, 27, 0.0), 15)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_wooden_fence_4k.glb"), 7.0, (-6.5, 6.0, 0.0), 90)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_wooden_fence_4k.glb"), 7.0, (6.5, 6.0, 0.0), 90)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_hay_bale_4k.glb"), 1.8, (-3.5, 8.0, 0.0), 20)
+          import_glb_normalized(find_first("aaa/11_Apex_Photogrammetry/verdansk_hay_bale_4k.glb"), 1.8, (4.0, 10.5, 0.0), 110)
+          import_glb_normalized(find_first("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb", "aaa/06_World_Props_Vehicles/foliage_palm.glb"), 11.0, (-20, 26, 0.0), 40)
+          import_glb_normalized(find_first("aaa/06_World_Props_Vehicles/foliage_birch_hd.glb", "aaa/06_World_Props_Vehicles/foliage_palm.glb"), 9.5, (22, 24, 0.0), 120)
+          import_glb_normalized(find_first("aaa/03_Soldier_Mocap/operators/op_04_ghillie_4k.glb", "aaa/03_Soldier_Mocap/operators/op_09_recon_4k.glb"), 1.85, (-1.2, 11.0, 0.0), 165)
+
+          add_camera_aimed(sc, loc=(0.0, -8.5, 2.0), target=(0.0, 16.0, 2.8), lens=28.0)
+          sc.render.filepath = str(GALLERY / "03_live_scene_farmland.jpg")
+          bpy.ops.render.render(write_still=True)
+
+          # ====================================================================
+          # HELPER: STUDIO 3D TURNTABLE THUMBNAIL RENDERER FOR CONTACT SHEETS!
+          # ====================================================================
+          def render_studio_thumb(glb_path, out_jpg, yaw_deg=35.0, cam_dist=2.15, cam_z=0.72):
+              sc = reset_scene(520, 420, samples=14)
+              set_world_hdri(sc, None, strength=0.65, fallback_rgb=(0.14, 0.17, 0.22))
+              add_sun(energy=4.2, color=(1.0, 0.96, 0.90), rot_deg=(45, 15, 38))
+              # Cool rim fill light
+              ld2 = bpy.data.lights.new("Rim", type="AREA")
+              ld2.energy = 120.0; ld2.color = (0.55, 0.78, 1.0); ld2.size = 3.0
+              lo2 = bpy.data.objects.new("Rim", ld2); bpy.context.collection.objects.link(lo2)
+              lo2.location = (-2.5, 2.5, 2.2)
+              lo2.rotation_euler = (Vector((0, 0, 0.5)) - lo2.location).to_track_quat("-Z", "Y").to_euler()
+
+              floor_m = make_tex_mat("StudioFloor", None, rough=0.45, fallback_rgb=(0.07, 0.08, 0.10))
+              add_textured_box("Floor", (0, 0, -0.05), (12, 12, 0.1), floor_m)
+
+              root, tris = import_glb_normalized(glb_path, 1.45, (0, 0, 0), yaw_deg)
+              if root is None:
+                  return 0
+              add_camera_aimed(sc, loc=(0.0, -cam_dist, cam_z), target=(0.0, 0.0, 0.48), lens=42.0)
+              sc.render.filepath = str(out_jpg)
+              bpy.ops.render.render(write_still=True)
+              return tris
+
+          # ====================================================================
+          # RENDER 4: PACK 2 (8 REAL 4K WEAPONS) + PACK 5 (8 REAL 4K OPERATORS)
+          # ====================================================================
+          print("=== [BLENDER 4/5] Rendering 16 Real 4K Weapons (Pack 2) & Operators (Pack 5) ===")
+          w_files = sorted((ASSETS / "aaa/04_Weapons_PBR").rglob("*.glb")) + sorted((ASSETS / "aaa/05_FPS_Hands_Rigs").rglob("*.glb"))
+          o_files = sorted((ASSETS / "aaa/03_Soldier_Mocap/operators").rglob("*.glb"))
+
+          manifest_cards = []
+          for idx, fp in enumerate(w_files[:8]):
+              oj = RENDERS / f"w_{idx:02d}.jpg"
+              tr = render_studio_thumb(fp, oj, yaw_deg=55.0, cam_dist=1.85, cam_z=0.58)
+              if oj.is_file():
+                  manifest_cards.append(("WEAPON", fp.name, tr, fp.stat().st_size, str(oj)))
+          for idx, fp in enumerate(o_files[:8]):
+              oj = RENDERS / f"o_{idx:02d}.jpg"
+              tr = render_studio_thumb(fp, oj, yaw_deg=18.0, cam_dist=2.15, cam_z=0.85)
+              if oj.is_file():
+                  manifest_cards.append(("OPERATOR", fp.name, tr, fp.stat().st_size, str(oj)))
+
+          # ====================================================================
+          # RENDER 5: 12 REAL 4K VERDANSK VEHICLES, BUILDINGS & TREES (PACKS 3/4/6/8)
+          # ====================================================================
+          print("=== [BLENDER 5/5] Rendering 12 Real 4K Verdansk Vehicles, Buildings & Foliage ===")
+          v_pref = [
+              "aaa/11_Apex_Photogrammetry/verdansk_city_bus_4k.glb",
+              "aaa/11_Apex_Photogrammetry/verdansk_armored_apc_4k.glb",
+              "aaa/11_Apex_Photogrammetry/verdansk_military_truck_4k.glb",
+              "aaa/11_Apex_Photogrammetry/extra_4k/sf_01_wrecked_tank_4k.glb",
+              "aaa/11_Apex_Photogrammetry/extra_4k/sf_02_train_wagon_4k.glb",
+              "aaa/11_Apex_Photogrammetry/extra_4k/sf_12_crashed_heli_4k.glb",
+              "aaa/11_Apex_Photogrammetry/verdansk_railway_track_4k.glb",
+              "aaa/11_Apex_Photogrammetry/verdansk_watchtower_4k.glb",
+              "aaa/12_Expansion_Maps/prison_hill/prison_cellblock_4k.glb",
+              "aaa/12_Expansion_Maps/quarry_railyard/brick_factory_4k.glb",
+              "aaa/06_World_Props_Vehicles/foliage_birch_hd.glb",
+              "aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",
+          ]
+          v_files = [ASSETS / p for p in v_pref if (ASSETS / p).is_file()]
+          # Top up to 12 from any other extracted world GLBs if some Sketchfab slots differed
+          seen = set(v_files)
+          for p in sorted((ASSETS / "aaa/11_Apex_Photogrammetry").rglob("*.glb")):
+              if len(v_files) >= 12: break
+              if p not in seen:
+                  v_files.append(p); seen.add(p)
+
+          world_cards = []
+          for idx, fp in enumerate(v_files[:12]):
+              oj = RENDERS / f"v_{idx:02d}.jpg"
+              tr = render_studio_thumb(fp, oj, yaw_deg=35.0, cam_dist=2.25, cam_z=0.78)
+              if oj.is_file():
+                  world_cards.append(("WORLD 4K", fp.name, tr, fp.stat().st_size, str(oj)))
+
+          import json as _j
+          Path("/tmp/vis/cards_meta.json").write_text(_j.dumps({"wo": manifest_cards, "world": world_cards}, indent=2), encoding="utf-8")
+          print(f"BLENDER DONE: {len(manifest_cards)} weapon/op renders + {len(world_cards)} world renders + 3 Full-HD scenes!")
+          BLENDER_PY
+
+          /tmp/blender_exe --background --python /tmp/vis/render_all.py
+
+      - name: "Stitch Showcase Sheets & Publish 6 Standalone HD Images to Public Release visual-preview-gallery"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'STITCH_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          GALLERY = Path("/tmp/vis/gallery")
+          meta = json.loads(Path("/tmp/vis/cards_meta.json").read_text(encoding="utf-8"))
+
+          def build_sheet(cards, title, subtitle, cols, out_path):
+              if not cards:
+                  return
+              rows = (len(cards) + cols - 1) // cols
+              cw, ch = 520, 420
+              hdr_h = 96
+              sheet = Image.new("RGB", (cols * cw + (cols + 1) * 14, hdr_h + rows * (ch + 40) + 18), (12, 15, 20))
+              dr = ImageDraw.Draw(sheet)
+              dr.text((20, 18), title, fill=(0, 229, 255))
+              dr.text((20, 50), subtitle, fill=(205, 215, 225))
+              for i, (tag, name, tris, sz, imgp) in enumerate(cards):
+                  c = i % cols; r = i // cols
+                  x = 14 + c * (cw + 14); y = hdr_h + r * (ch + 40)
+                  im = Image.open(imgp).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS)
+                  sheet.paste(im, (x, y))
+                  dr.rectangle([x, y + ch, x + cw, y + ch + 32], fill=(22, 27, 35))
+                  col_t = (255, 193, 7) if tag == "WEAPON" else ((224, 64, 251) if tag == "OPERATOR" else (0, 230, 118))
+                  dr.text((x + 8, y + ch + 9), f"[{tag}] {name[:28]} | {tris:,} tris | {sz/1048576:.1f} MB", fill=col_t)
+              sheet.save(out_path, format="JPEG", quality=93, optimize=True)
+              print(f"STITCHED {out_path.name} ({out_path.stat().st_size/1024:.0f} KB)")
+
+          build_sheet(
+              meta.get("wo", []),
+              "DROPLINE v1.3.1 — REAL PACK 2 (4K WEAPONS) & PACK 5 (4K TACTICAL OPERATORS)",
+              "Direct 3D Cycles renders of your actual live .glb assets from DropLine-DLC (exact meshes, textures & triangle counts)",
+              4,
+              GALLERY / "05_weapons_and_operators_4k_showcase.jpg"
+          )
+          build_sheet(
+              meta.get("world", []),
+              "DROPLINE v1.3.1 — REAL PACK 3/4/6/8 VERDANSK VEHICLES, BUILDINGS & TREES",
+              "Direct 3D Cycles renders of your actual live Verdansk/Rebirth street props, arena buildings & foliage .glb files",
+              4,
+              GALLERY / "06_verdansk_vehicles_landmarks_showcase.jpg"
+          )
+
+          imgs = sorted(GALLERY.glob("*.jpg"))
+          tot_mb = sum(p.stat().st_size for p in imgs) / 1048576.0
+          print(f"\nALL {len(imgs)} PREVIEW IMAGES READY ({tot_mb:.2f} MB total — view directly in Chrome on phone!):")
+          for p in imgs:
+              print(f"  - {p.name} ({p.stat().st_size/1024:.0f} KB)")
+          STITCH_PY
+
+          TAG="visual-preview-gallery"
+          NOTES=$(cat << 'EOF'
+          ## DropLine v1.3.1 — Real 20GB Cloud Visual Preview Gallery (0 MB Build Cost!)
+          Tap any image below directly inside Chrome on your phone (~0.4–1.2 MB each):
+
+          ![Prison Hill Scene](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/01_live_scene_prison_hill.jpg)
+          ![Quarry Rail Yard Scene](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/02_live_scene_quarry_railyard.jpg)
+          ![Farmland Compound Scene](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/03_live_scene_farmland.jpg)
+          ![Real Decoded 4K ASTC 4x4 Biomes](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/04_4k_astc_biomes_closeup_grid.jpg)
+          ![Real 4K Weapons & Operators](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/05_weapons_and_operators_4k_showcase.jpg)
+          ![Real Verdansk Vehicles & Landmarks](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-preview-gallery/06_verdansk_vehicles_landmarks_showcase.jpg)
+          EOF
+          )
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/vis/gallery/*.jpg -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/vis/gallery/*.jpg \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine 20GB Real Visual Preview Gallery (View in Phone Browser!)" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/vis /tmp/tools
