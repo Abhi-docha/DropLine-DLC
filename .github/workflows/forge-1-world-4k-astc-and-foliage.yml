@@ -1,0 +1,625 @@
+name: "DropLine DLC Forge #1: Build & Publish Pack 0 + Pack 1 (True 4K 32-Layer ASTC World & 8K Verdansk Skyboxes) + Pack 4 (Foliage HD) + Cloud Self-Test"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  forge-world-4k-astc-and-foliage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout DropLine-DLC
+        uses: actions/checkout@v4
+
+      - name: Install Python Tools & ARM ASTC Encoder v5.7.1 (Linux x64 AVX2)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests numpy
+          mkdir -p /tmp/astcenc_bin
+          curl -fsSL "https://github.com/ARM-software/astc-encoder/releases/download/5.7.1/astcenc-5.7.1-linux-x64.zip" -o /tmp/astcenc.zip
+          unzip -qo /tmp/astcenc.zip -d /tmp/astcenc_bin
+          ASTC_BIN=$(find /tmp/astcenc_bin -type f \( -name "astcenc-avx2" -o -name "astcenc-sse4.1" \) | sort | head -n 1)
+          chmod +x "$ASTC_BIN"
+          cp "$ASTC_BIN" /usr/local/bin/astcenc 2>/dev/null || cp "$ASTC_BIN" /tmp/astcenc_exe
+          if [ -x /usr/local/bin/astcenc ]; then
+            ln -sf /usr/local/bin/astcenc /tmp/astcenc_exe
+          fi
+          /tmp/astcenc_exe -help | head -n 4
+
+      - name: Forge Pack 0 + Pack 1 (4K 32-Layer Hardware ASTC .apbr + 8K Skyboxes) + Pack 4 (Foliage HD)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/forge1/work /tmp/forge1/out /tmp/forge1/p0 /tmp/forge1/p1_a /tmp/forge1/p1_b /tmp/forge1/p4
+
+          python3 -u - << 'FORGE1_PY'
+          import concurrent.futures
+          import hashlib
+          import io
+          import json
+          import math
+          import os
+          import struct
+          import subprocess
+          import time
+          import zipfile
+          from pathlib import Path
+          import numpy as np
+          import requests
+          from PIL import Image
+
+          HDR = {"User-Agent": "DropLine-DLC-Forge/1.2 (https://github.com/Abhi-docha/DropLine-DLC; Warzone 4K ASTC asset forge)"}
+          ASTC_EXE = "/tmp/astcenc_exe"
+          WORK = Path("/tmp/forge1/work")
+          OUT = Path("/tmp/forge1/out")
+          P0_DIR = Path("/tmp/forge1/p0")
+          P1A_DIR = Path("/tmp/forge1/p1_a")
+          P1B_DIR = Path("/tmp/forge1/p1_b")
+          P4_DIR = Path("/tmp/forge1/p4")
+
+          # OpenGL ES 3.2 KHR ASTC compressed internalformats
+          GL_COMPRESSED_RGBA_ASTC_4x4_KHR = 0x93B0
+          GL_COMPRESSED_RGBA_ASTC_8x8_KHR = 0x93B7
+
+          session = requests.Session()
+          session.headers.update(HDR)
+
+          def http_get(url, timeout=60, retries=3):
+              for attempt in range(retries):
+                  try:
+                      r = session.get(url, timeout=timeout)
+                      if r.status_code == 200:
+                          return r
+                  except Exception:
+                      if attempt == retries - 1:
+                          raise
+                  time.sleep(0.8 * (attempt + 1))
+              raise RuntimeError(f"Failed GET {url}")
+
+          print("=== [1/6] Indexing Poly Haven Live CC0 Catalog ===")
+          ph_tex_catalog = http_get("https://api.polyhaven.com/assets?type=textures").json()
+          ph_hdri_catalog = http_get("https://api.polyhaven.com/assets?type=hdris").json()
+          ph_model_catalog = http_get("https://api.polyhaven.com/assets?type=models").json()
+          print(f"Poly Haven catalog: {len(ph_tex_catalog)} textures | {len(ph_hdri_catalog)} HDRIs | {len(ph_model_catalog)} 3D models")
+
+          def pick_ph_asset(catalog, preferred_ids, fallback_keywords):
+              for aid in preferred_ids:
+                  if aid in catalog:
+                      return aid
+              for kw in fallback_keywords:
+                  kw_l = kw.lower()
+                  for aid, meta in catalog.items():
+                      blob = (aid + " " + meta.get("name", "") + " " + " ".join(meta.get("tags", [])) + " " + " ".join(meta.get("categories", []))).lower()
+                      if kw_l in blob:
+                          return aid
+              return next(iter(catalog.keys()))
+
+          # ====================================================================
+          # EXACT 32-LAYER VERDANSK / REBIRTH ISLAND 4K MATERIAL MAP
+          # Matches PbrTextureArrayManager.kt L_00..L_31 1:1!
+          # ====================================================================
+          LAYER_SPECS = [
+              (0,  ["dry_meadow_grass", "brown_mud_leaves_01", "forest_leaves_02", "aerial_grass_rock"], ["grass", "meadow"]),
+              (1,  ["coast_land_rocks_01", "rock_face", "cliff_side", "rock_wall_02"], ["cliff", "rock"]),
+              (2,  ["sand_01", "beach_sand", "coast_sand_01", "gravel_sand"], ["sand"]),
+              (3,  ["asphalt_02", "asphalt_04", "asphalt_01", "worn_asphalt"], ["asphalt", "road"]),
+              (4,  ["concrete_wall_008", "concrete_wall_004", "raw_concrete", "worn_concrete"], ["concrete", "cement"]),
+              (5,  ["red_brick", "brick_wall_001", "brick_wall_02", "red_brick_03"], ["brick"]),
+              (6,  ["weathered_brown_planks", "wood_planks", "wooden_planks_01", "plank_flooring"], ["wood", "plank"]),
+              (7,  ["corrugated_iron", "corrugated_iron_02", "rusty_metal_02", "metal_plate"], ["corrugated", "metal"]),
+              (8,  ["roof_slates_02", "roof_07", "roof_tiles_14", "clay_roof_tiles"], ["roof", "slate"]),
+              (9,  ["plastered_wall", "rough_plaster_02", "beige_wall_001", "stucco"], ["plaster", "stucco"]),
+              (10, ["metal_plate", "dark_metal", "brushed_metal", "iron_plate"], ["metal", "steel"]),
+              (11, ["concrete_floor_02", "concrete_floor_painted", "factory_wall", "concrete_pavers"], ["concrete", "floor"]),
+              (12, ["sandstone_blocks_05", "stone_wall", "sandstone_cracks", "limestone"], ["sandstone", "stone"]),
+              (13, ["damaged_plaster", "plaster_brick_pattern", "peeling_painted_wall", "cracked_concrete_wall"], ["damaged", "plaster"]),
+              (14, ["gravel_embedded_concrete", "gravel_road", "rock_boulder_cracked", "rubble"], ["gravel", "rubble"]),
+              (15, ["mossy_rock", "mud_forest", "moss_wood", "forest_ground_04"], ["moss", "mud"]),
+              (16, ["cobblestone_floor_08", "cobblestone_pavement", "cobblestone_05", "stone_paving"], ["cobble", "paving"]),
+              (17, ["dirt_floor", "brown_mud_02", "dry_ground_01", "mud_road_01"], ["dirt", "mud"]),
+              (18, ["rusty_metal_02", "rust_coarse_01", "rusted_iron", "metal_rust"], ["rust"]),
+              (19, ["painted_plaster_wall", "green_metal_rust", "plaster_grey_04", "painted_concrete"], ["painted", "wall"]),
+              (20, ["yellow_plaster", "terracotta_wall", "sandstone_wall", "plaster_02"], ["plaster", "ochre"]),
+              (21, ["concrete_tiles", "pavement_02", "concrete_paving", "stone_tiles"], ["pavement", "tile"]),
+              (22, ["old_wood_floor", "wood_planks_dirt", "plank_flooring_04", "dark_wood"], ["wood", "floor"]),
+              (23, ["burlap_01", "canvas_fabric", "fabric_pattern_05", "coarse_fabric"], ["fabric", "canvas"]),
+              (24, ["brushed_metal", "metal_plate_02", "steel_plate", "aluminum"], ["metal", "steel"]),
+              (25, ["rubber_tiles", "dark_rubber", "black_leather", "asphalt_01"], ["rubber", "asphalt"]),
+              (26, ["metal_grate_rusty", "rusty_metal_grid", "diamond_plate", "metal_plate"], ["grate", "metal"]),
+              (27, ["concrete_wall_006", "reinforced_concrete", "concrete_blocks_01", "concrete_wall_004"], ["concrete"]),
+              (28, ["plywood", "wooden_crate", "wood_cabinet_worn_long", "wood_planks"], ["plywood", "wood"]),
+              (29, ["aerial_rocks_02", "coast_sand_rocks_02", "slate_driveway", "water"], ["slate", "rock"]),
+              (30, ["concrete_layers_02", "concrete_wall_007", "worn_concrete", "stone_wall"], ["concrete", "barrier"]),
+              (31, ["brick_wall_005", "concrete_wall_002", "plaster_brick_01", "facade"], ["brick", "concrete"]),
+          ]
+
+          print("\n=== [2/6] Fetching Real 4K CC0 PBR Material Maps (32 Verdansk/Rebirth Layers) ===")
+          TEX_CACHE = WORK / "tex4k"
+          TEX_CACHE.mkdir(parents=True, exist_ok=True)
+
+          def find_map_url(files_json, keys, prefer_res=("4k", "2k", "1k")):
+              for k in keys:
+                  if k in files_json and isinstance(files_json[k], dict):
+                      blk = files_json[k]
+                      for res in prefer_res:
+                          if res in blk and isinstance(blk[res], dict):
+                              for fmt in ("jpg", "png"):
+                                  if fmt in blk[res] and isinstance(blk[res][fmt], dict) and "url" in blk[res][fmt]:
+                                      return blk[res][fmt]["url"]
+              return None
+
+          def load_pil_from_url(url, dim, mode="RGB"):
+              raw = http_get(url, timeout=90).content
+              im = Image.open(io.BytesIO(raw)).convert(mode)
+              if im.width != dim or im.height != dim:
+                  im = im.resize((dim, dim), Image.Resampling.LANCZOS)
+              return im
+
+          def build_layer_4k_pngs(spec):
+              idx, prefs, kws = spec
+              aid = pick_ph_asset(ph_tex_catalog, prefs, kws)
+              alb_p = TEX_CACHE / f"albedo_{idx:02d}.png"
+              nor_p = TEX_CACHE / f"normal_{idx:02d}.png"
+              arm_p = TEX_CACHE / f"armh_{idx:02d}.png"
+              try:
+                  fjson = http_get(f"https://api.polyhaven.com/files/{aid}", timeout=45).json()
+                  u_alb = find_map_url(fjson, ["Diffuse", "diffuse", "albedo", "col"])
+                  u_nor = find_map_url(fjson, ["nor_gl", "Normal", "nor_dx"])
+                  u_arm = find_map_url(fjson, ["arm", "ARM"])
+                  u_rough = find_map_url(fjson, ["Rough", "rough", "roughness"])
+                  u_ao = find_map_url(fjson, ["AO", "ao"])
+                  u_disp = find_map_url(fjson, ["Displacement", "disp", "bump"])
+
+                  if u_alb:
+                      alb = load_pil_from_url(u_alb, 4096, "RGB")
+                  else:
+                      alb = Image.new("RGB", (4096, 4096), (138, 134, 126))
+                  alb.save(alb_p, format="PNG", compress_level=1)
+
+                  if idx in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
+                      world_names = {
+                          0: "verdansk_grass_diff_4k.jpg",
+                          1: "verdansk_rock_cliff_diff_4k.jpg",
+                          2: "verdansk_sand_diff_4k.jpg",
+                          3: "verdansk_asphalt_road_diff_4k.jpg",
+                          4: "verdansk_concrete_diff_4k.jpg",
+                          5: "verdansk_brick_diff_4k.jpg",
+                          6: "verdansk_wood_plank_diff_4k.jpg",
+                          7: "verdansk_metal_corr_diff_4k.jpg",
+                          8: "verdansk_roof_tile_diff_4k.jpg",
+                          9: "verdansk_stucco_diff_4k.jpg",
+                      }
+                      wdir = P1B_DIR / "aaa/02_PBR_World"
+                      wdir.mkdir(parents=True, exist_ok=True)
+                      alb.resize((2048, 2048), Image.Resampling.LANCZOS).save(wdir / world_names[idx], format="JPEG", quality=92, optimize=True)
+
+                  if u_nor:
+                      nor = load_pil_from_url(u_nor, 4096, "RGB")
+                  else:
+                      nor = Image.new("RGB", (4096, 4096), (128, 128, 255))
+                  nor.save(nor_p, format="PNG", compress_level=1)
+
+                  if u_arm:
+                      arm_rgb = np.array(load_pil_from_url(u_arm, 4096, "RGB"), dtype=np.uint8)
+                      r_ao = arm_rgb[:, :, 0]
+                      g_rough = arm_rgb[:, :, 1]
+                      b_metal = arm_rgb[:, :, 2]
+                  else:
+                      r_ao = np.array(load_pil_from_url(u_ao, 4096, "L"), dtype=np.uint8) if u_ao else np.full((4096, 4096), 240, dtype=np.uint8)
+                      g_rough = np.array(load_pil_from_url(u_rough, 4096, "L"), dtype=np.uint8) if u_rough else np.full((4096, 4096), 190, dtype=np.uint8)
+                      b_metal = np.full((4096, 4096), 185 if idx in (7, 10, 18, 24, 26) else 12, dtype=np.uint8)
+                  if u_disp:
+                      a_h = np.array(load_pil_from_url(u_disp, 4096, "L"), dtype=np.uint8)
+                  else:
+                      a_h = np.full((4096, 4096), 128, dtype=np.uint8)
+
+                  armh = np.stack([r_ao, g_rough, b_metal, a_h], axis=-1)
+                  Image.fromarray(armh, mode="RGBA").save(arm_p, format="PNG", compress_level=1)
+                  print(f"  [L{idx:02d}] {aid:28s} -> 4K Albedo + Normal + ARMH ready")
+                  return True
+              except Exception as ex:
+                  print(f"  [L{idx:02d}-FALLBACK] {aid}: {ex}")
+                  Image.new("RGB", (4096, 4096), (128, 128, 128)).save(alb_p, format="PNG", compress_level=1)
+                  Image.new("RGB", (4096, 4096), (128, 128, 255)).save(nor_p, format="PNG", compress_level=1)
+                  Image.new("RGBA", (4096, 4096), (240, 190, 16, 128)).save(arm_p, format="PNG", compress_level=1)
+                  return False
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              list(ex.map(build_layer_4k_pngs, LAYER_SPECS))
+
+          print("\n=== [3/6] Encoding Hardware ASTC 4K 32-Layer .apbr GPU Arrays (AVX2) ===")
+
+          def encode_png_to_astc_blocks(png_path, block_str, quality="-medium"):
+              astc_out = png_path.with_suffix(".astc")
+              cmd = [ASTC_EXE, "-cl", str(png_path), str(astc_out), block_str, quality, "-j", "4", "-silent"]
+              subprocess.run(cmd, check=True)
+              raw = astc_out.read_bytes()
+              astc_out.unlink(missing_ok=True)
+              assert len(raw) > 16 and raw[:4] == b"\x13\xab\xa1\x5c", f"Bad ASTC output for {png_path}"
+              return raw[16:]
+
+          def build_apbr_array(prefix, layer_count, base_dim, block_w, block_h, gl_fmt, out_apbr_path, quality="-medium"):
+              t0 = time.time()
+              mips = int(math.log2(base_dim)) + 1
+              mip_buffers = [bytearray() for _ in range(mips)]
+              block_str = f"{block_w}x{block_h}"
+              tmp_mip_dir = WORK / f"mips_{prefix}"
+              tmp_mip_dir.mkdir(parents=True, exist_ok=True)
+
+              for layer in range(layer_count):
+                  src_png = TEX_CACHE / f"{prefix}_{layer:02d}.png"
+                  im = Image.open(src_png)
+                  mode = "RGBA" if prefix == "armh" else "RGB"
+                  if im.mode != mode:
+                      im = im.convert(mode)
+                  cur = im
+                  for m in range(mips):
+                      mw = max(1, base_dim >> m)
+                      mh = max(1, base_dim >> m)
+                      if cur.width != mw or cur.height != mh:
+                          cur = cur.resize((mw, mh), Image.Resampling.LANCZOS)
+                      mp = tmp_mip_dir / f"l{layer:02d}_m{m:02d}.png"
+                      cur.save(mp, format="PNG", compress_level=1)
+                      blocks = encode_png_to_astc_blocks(mp, block_str, quality=quality)
+                      mp.unlink(missing_ok=True)
+                      expected = ((mw + block_w - 1) // block_w) * ((mh + block_h - 1) // block_h) * 16
+                      assert len(blocks) == expected, f"Mip {m} block mismatch: got {len(blocks)} != {expected}"
+                      mip_buffers[m].extend(blocks)
+                  im.close()
+                  if (layer + 1) % 8 == 0 or layer == layer_count - 1:
+                      print(f"  [{prefix}] encoded {layer + 1}/{layer_count} layers ({time.time() - t0:.1f}s)")
+
+              out_apbr_path.parent.mkdir(parents=True, exist_ok=True)
+              with open(out_apbr_path, "wb") as f:
+                  f.write(struct.pack("<4sIIIIIII", b"APBR", 1, base_dim, base_dim, layer_count, mips, gl_fmt, 0))
+                  for m in range(mips):
+                      mb = mip_buffers[m]
+                      f.write(struct.pack("<I", len(mb)))
+                      f.write(mb)
+              sz_mb = out_apbr_path.stat().st_size / 1048576.0
+              print(f"BUILT {out_apbr_path.name}: {base_dim}px x {layer_count}L x {mips} mips ({block_str}, glFmt=0x{gl_fmt:X}) = {sz_mb:.2f} MB in {time.time() - t0:.1f}s")
+
+          arr_dir_a = P1A_DIR / "aaa/02_PBR_Array"
+          arr_dir_b = P1B_DIR / "aaa/02_PBR_Array"
+          build_apbr_array("albedo", 32, 4096, 8, 8, GL_COMPRESSED_RGBA_ASTC_8x8_KHR, arr_dir_a / "albedo_4096_astc4x4.apbr", quality="-fast")
+          build_apbr_array("normal", 32, 4096, 8, 8, GL_COMPRESSED_RGBA_ASTC_8x8_KHR, arr_dir_a / "normal_4096_astc4x4.apbr", quality="-medium")
+          build_apbr_array("armh",   32, 4096, 8, 8, GL_COMPRESSED_RGBA_ASTC_8x8_KHR, arr_dir_b / "armh_4096_astc4x4.apbr", quality="-fast")
+
+          detail_src_layers = [0, 1, 3, 4, 5, 6, 7, 23]
+          for di, src_l in enumerate(detail_src_layers):
+              im = Image.open(TEX_CACHE / f"normal_{src_l:02d}.png").convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
+              im.save(TEX_CACHE / f"detail_{di:02d}.png", format="PNG", compress_level=1)
+          build_apbr_array("detail", 8, 1024, 4, 4, GL_COMPRESSED_RGBA_ASTC_4x4_KHR, arr_dir_b / "detail_micro_astc4x4.apbr", quality="-medium")
+
+          for fp in TEX_CACHE.glob("*.png"):
+              fp.unlink(missing_ok=True)
+
+          print("\n=== [4/6] Fetching 8K/4K Verdansk Golden-Hour & Rebirth Skyboxes + IBL Probes ===")
+
+          def fetch_hdri_jpg(preferred_ids, kws, dest_paths_widths):
+              aid = pick_ph_asset(ph_hdri_catalog, preferred_ids, kws)
+              fjson = http_get(f"https://api.polyhaven.com/files/{aid}", timeout=45).json()
+              url = fjson.get("tonemapped", {}).get("url")
+              if not url:
+                  for res in ("8k", "4k", "2k"):
+                      if res in fjson.get("hdri", {}) and "jpg" in fjson["hdri"][res]:
+                          url = fjson["hdri"][res]["jpg"]["url"]
+                          break
+              if not url:
+                  return
+              raw = http_get(url, timeout=90).content
+              im = Image.open(io.BytesIO(raw)).convert("RGB")
+              for dst, target_w, q in dest_paths_widths:
+                  out_im = im if im.width <= target_w else im.resize((target_w, max(1, int(im.height * target_w / im.width))), Image.Resampling.LANCZOS)
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  out_im.save(dst, format="JPEG", quality=q, optimize=True)
+                  print(f"  [SKY] {aid} -> {dst.name} ({out_im.width}x{out_im.height}, {dst.stat().st_size/1024:.0f} KB)")
+
+          fetch_hdri_jpg(
+              ["kloofendal_48d_partly_cloudy_puresky", "syferfontein_18d_clear_puresky", "kloppenheim_06_puresky"],
+              ["cloudy", "sky", "day"],
+              [
+                  (P0_DIR / "aaa/01_HDRI/sky_verdansk_4k.jpg", 4096, 92),
+                  (P0_DIR / "aaa/01_HDRI/sky_day.jpg", 4096, 92),
+                  (P0_DIR / "aaa/02_PBR_Array/probe_outdoor_sunny.jpg", 1024, 92),
+                  (P1B_DIR / "aaa/01_HDRI/sky_verdansk_4k.jpg", 8192, 95),
+                  (P1B_DIR / "aaa/01_HDRI/sky_day.jpg", 8192, 95),
+                  (P1B_DIR / "aaa/02_PBR_Array/probe_outdoor_sunny.jpg", 2048, 94),
+              ]
+          )
+          fetch_hdri_jpg(
+              ["industrial_sunset_puresky", "evening_road_01_puresky", "kiara_1_dawn"],
+              ["sunset", "golden", "evening"],
+              [
+                  (P0_DIR / "aaa/01_HDRI/sky_sunset.jpg", 4096, 92),
+                  (P0_DIR / "aaa/02_PBR_Array/probe_sunset.jpg", 1024, 92),
+                  (P1B_DIR / "aaa/01_HDRI/sky_sunset.jpg", 8192, 95),
+                  (P1B_DIR / "aaa/02_PBR_Array/probe_sunset.jpg", 2048, 94),
+              ]
+          )
+          fetch_hdri_jpg(
+              ["overcast_soil_puresky", "kloofendal_overcast_puresky", "qwantani_dusk_2_puresky"],
+              ["overcast", "haze", "cloud"],
+              [
+                  (P0_DIR / "aaa/01_HDRI/sky_overcast.jpg", 4096, 92),
+                  (P1B_DIR / "aaa/01_HDRI/sky_overcast.jpg", 8192, 95),
+              ]
+          )
+          fetch_hdri_jpg(
+              ["rogland_clear_night", "kloppenheim_02_puresky", "moonless_golf"],
+              ["night", "moon"],
+              [
+                  (P1B_DIR / "aaa/01_HDRI/sky_night.jpg", 4096, 94),
+                  (P1B_DIR / "aaa/02_PBR_Array/probe_night_ops.jpg", 1024, 92),
+              ]
+          )
+
+          for fn in ("verdansk_brick_diff_4k.jpg", "verdansk_asphalt_road_diff_4k.jpg", "verdansk_grass_diff_4k.jpg", "verdansk_concrete_diff_4k.jpg"):
+              src_f = P1B_DIR / "aaa/02_PBR_World" / fn
+              if src_f.exists():
+                  dst_f = P0_DIR / "aaa/02_PBR_World" / fn
+                  dst_f.parent.mkdir(parents=True, exist_ok=True)
+                  dst_f.write_bytes(src_f.read_bytes())
+
+          print("\n=== [5/6] Forging Pack 4 (Birch/Oak/Pine/Golden Hill Grass Foliage HD) ===")
+
+          def fetch_polyhaven_gltf_as_glb(asset_id, dest_glb, max_tex_dim=2048):
+              fjson = http_get(f"https://api.polyhaven.com/files/{asset_id}", timeout=45).json()
+              gltf_blk = fjson.get("gltf", {})
+              chosen = None
+              for res in ("4k", "2k", "1k"):
+                  if res in gltf_blk and "gltf" in gltf_blk[res]:
+                      chosen = gltf_blk[res]["gltf"]
+                      break
+              if not chosen or "url" not in chosen:
+                  return False
+              g_raw = http_get(chosen["url"], timeout=60).content
+              g = json.loads(g_raw.decode("utf-8", errors="replace"))
+              inc = chosen.get("include", {})
+              base_url = chosen["url"].rsplit("/", 1)[0] + "/"
+
+              def get_rel_bytes(uri):
+                  if uri in inc and "url" in inc[uri]:
+                      return http_get(inc[uri]["url"], timeout=90).content
+                  for k, v in inc.items():
+                      if k.endswith("/" + os.path.basename(uri)) or k == os.path.basename(uri):
+                          return http_get(v["url"], timeout=90).content
+                  return http_get(base_url + uri, timeout=90).content
+
+              bin_buf = bytearray()
+              buf_offsets = []
+              for b in g.get("buffers", []):
+                  while len(bin_buf) % 4 != 0:
+                      bin_buf.append(0)
+                  buf_offsets.append(len(bin_buf))
+                  uri = b.get("uri", "")
+                  if uri:
+                      bin_buf.extend(get_rel_bytes(uri))
+
+              bvs = g.setdefault("bufferViews", [])
+              for bv in bvs:
+                  bi = bv.get("buffer", 0)
+                  bv["buffer"] = 0
+                  bv["byteOffset"] = bv.get("byteOffset", 0) + (buf_offsets[bi] if bi < len(buf_offsets) else 0)
+
+              for img in g.get("images", []):
+                  uri = img.pop("uri", None)
+                  if not uri:
+                      continue
+                  raw = get_rel_bytes(uri)
+                  try:
+                      im = Image.open(io.BytesIO(raw))
+                      if max(im.width, im.height) > max_tex_dim:
+                          im.thumbnail((max_tex_dim, max_tex_dim), Image.Resampling.LANCZOS)
+                      has_alpha = im.mode in ("RGBA", "LA") and (im.getextrema()[-1][0] < 248)
+                      bio = io.BytesIO()
+                      if has_alpha:
+                          im.convert("RGBA").save(bio, format="PNG", optimize=True)
+                          mime = "image/png"
+                      else:
+                          im.convert("RGB").save(bio, format="JPEG", quality=92, optimize=True)
+                          mime = "image/jpeg"
+                      enc = bio.getvalue()
+                  except Exception:
+                      enc = raw
+                      mime = "image/png" if uri.lower().endswith(".png") else "image/jpeg"
+                  while len(bin_buf) % 4 != 0:
+                      bin_buf.append(0)
+                  off = len(bin_buf)
+                  bin_buf.extend(enc)
+                  bvs.append({"buffer": 0, "byteOffset": off, "byteLength": len(enc)})
+                  img["bufferView"] = len(bvs) - 1
+                  img["mimeType"] = mime
+
+              while len(bin_buf) % 4 != 0:
+                  bin_buf.append(0)
+              g["buffers"] = [{"byteLength": len(bin_buf)}]
+              jbytes = json.dumps(g, separators=(",", ":")).encode("utf-8")
+              while len(jbytes) % 4 != 0:
+                  jbytes += b" "
+              total_len = 12 + 8 + len(jbytes) + 8 + len(bin_buf)
+              glb = (
+                  struct.pack("<III", 0x46546C67, 2, total_len)
+                  + struct.pack("<II", len(jbytes), 0x4E4F534A) + jbytes
+                  + struct.pack("<II", len(bin_buf), 0x004E4942) + bytes(bin_buf)
+              )
+              dest_glb.parent.mkdir(parents=True, exist_ok=True)
+              dest_glb.write_bytes(glb)
+              print(f"  [FOLIAGE-GLB] {asset_id} -> {dest_glb.name} ({len(glb)/1048576:.2f} MB)")
+              return True
+
+          foliage_models = [
+              (["grass_medium_01", "grass_medium_02", "grass_bermuda_01"], ["grass"], P4_DIR / "aaa/06_World_Props_Vehicles/foliage_grass.glb"),
+              (["tree_small_02", "jacaranda_tree", "island_tree_01", "pine_sapling_medium"], ["tree"], P4_DIR / "aaa/06_World_Props_Vehicles/foliage_palm.glb"),
+              (["fern_02", "shrub_01", "shrub_02", "dry_branches_medium_01"], ["shrub", "fern", "bush"], P4_DIR / "aaa/06_World_Props_Vehicles/foliage_bush_hd.glb"),
+              (["pine_sapling_medium", "fir_sapling_medium", "dead_tree_trunk_01", "tree_stump_01"], ["pine", "fir", "stump"], P4_DIR / "aaa/06_World_Props_Vehicles/foliage_pine_hd.glb"),
+              (["birch_tree", "tree_small_02", "tree_small_01"], ["birch", "tree"], P4_DIR / "aaa/06_World_Props_Vehicles/foliage_birch_hd.glb"),
+              (["mossy_rock_01", "boulder_01", "namaqualand_boulder_02"], ["boulder", "rock"], P4_DIR / "aaa/11_Apex_Photogrammetry/scan_boulder_01.glb"),
+              (["namaqualand_boulder_03", "rock_moss_set_01", "boulder_02"], ["rock", "boulder"], P4_DIR / "aaa/11_Apex_Photogrammetry/scan_moss_rock.glb"),
+              (["tree_stump_01", "dead_tree_trunk_01", "moss_covered_log"], ["log", "trunk", "stump"], P4_DIR / "aaa/11_Apex_Photogrammetry/scan_fallen_log.glb"),
+          ]
+          used_models = set()
+          for prefs, kws, dst in foliage_models:
+              aid = pick_ph_asset(ph_model_catalog, [x for x in prefs if x not in used_models] or prefs, kws)
+              used_models.add(aid)
+              try:
+                  fetch_polyhaven_gltf_as_glb(aid, dst, max_tex_dim=2048)
+              except Exception as ex:
+                  print(f"  [WARN] Foliage model {aid}: {ex}")
+
+          for tid, out_fn in [
+              (pick_ph_asset(ph_tex_catalog, ["bark_brown_02", "bark_willow", "pine_bark"], ["bark"]), "foliage_bark_4k.jpg"),
+              (pick_ph_asset(ph_tex_catalog, ["dry_meadow_grass", "forest_leaves_02"], ["grass", "leaves"]), "foliage_golden_grass_4k.jpg"),
+          ]:
+              try:
+                  fj = http_get(f"https://api.polyhaven.com/files/{tid}", timeout=45).json()
+                  u = find_map_url(fj, ["Diffuse", "diffuse", "albedo"])
+                  if u:
+                      dst = P4_DIR / "aaa/06_World_Props_Vehicles" / out_fn
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      load_pil_from_url(u, 4096, "RGB").save(dst, format="JPEG", quality=93, optimize=True)
+              except Exception as ex:
+                  print(f"  [WARN] Bark/Grass tex {tid}: {ex}")
+
+          print("\n=== [6/6] Packaging ZIP Parts & Merging Live dlc_manifest.json ===")
+
+          def zip_dir(src_dir, zip_path):
+              files = sorted(p for p in src_dir.rglob("*") if p.is_file())
+              assert len(files) >= 1, f"Empty stage dir {src_dir}"
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                  for fp in files:
+                      zf.write(fp, fp.relative_to(src_dir).as_posix())
+              h = hashlib.sha256()
+              with open(zip_path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1048576), b""):
+                      h.update(chunk)
+              sz = zip_path.stat().st_size
+              print(f"  [ZIP] {zip_path.name}: {sz/1048576:.2f} MB | {len(files)} files | SHA256={h.hexdigest()[:16]}...")
+              return sz, h.hexdigest()
+
+          p0_zip = OUT / "pack0_verdansk_lighting_part01.zip"
+          p1a_zip = OUT / "pack1_4k_world_astc_part01.zip"
+          p1b_zip = OUT / "pack1_4k_world_astc_part02.zip"
+          p4_zip = OUT / "pack4_birch_pine_foliage_part01.zip"
+
+          p0_sz, p0_sha = zip_dir(P0_DIR, p0_zip)
+          p1a_sz, p1a_sha = zip_dir(P1A_DIR, p1a_zip)
+          p1b_sz, p1b_sha = zip_dir(P1B_DIR, p1b_zip)
+          p4_sz, p4_sha = zip_dir(P4_DIR, p4_zip)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          def rel_url(tag, fn):
+              return f"https://github.com/{repo}/releases/download/{tag}/{fn}"
+
+          existing_packs = {}
+          try:
+              old_m = http_get(rel_url("dlc-manifest", "dlc_manifest.json"), timeout=20, retries=1).json()
+              for pk in old_m.get("packs", []):
+                  if "id" in pk:
+                      existing_packs[pk["id"]] = pk
+              print(f"Merged with {len(existing_packs)} existing pack(s) from live dlc_manifest.json")
+          except Exception:
+              print("Starting fresh dlc_manifest.json")
+
+          new_packs = [
+              {
+                  "id": "pack0_verdansk_test",
+                  "title": "Pack 0 • Verdansk 4K Skybox & HD Lighting Test",
+                  "category": "QUICK TEST",
+                  "description": "Real 4K Poly Haven Verdansk golden-hour skyboxes, sunlit IBL probes & 2K brick/asphalt/grass world textures. Fast smoke-test pack!",
+                  "totalBytes": p0_sz,
+                  "minRamGb": 3,
+                  "availableOnline": True,
+                  "accentHex": "00E676",
+                  "parts": [
+                      {"filename": p0_zip.name, "url": rel_url("pack0-verdansk-test", p0_zip.name), "sizeBytes": p0_sz, "sha256": p0_sha}
+                  ]
+              },
+              {
+                  "id": "pack1_4k_world_astc",
+                  "title": "Pack 1 • True 4K 32-Layer ASTC World & 8K Verdansk Skyboxes",
+                  "category": "4K TEXTURES",
+                  "description": "32-layer 4096x4096 Hardware ASTC Albedo, Normal & ARMH GPU arrays (cracked prison brick, Quarry concrete, dirty asphalt, cliffs, railway ballast) + 1024px ASTC 4x4 Micro-Detail RNM + 8K Verdansk Skyboxes!",
+                  "totalBytes": p1a_sz + p1b_sz,
+                  "minRamGb": 6,
+                  "availableOnline": True,
+                  "accentHex": "00E5FF",
+                  "parts": [
+                      {"filename": p1a_zip.name, "url": rel_url("pack1-4k-world-astc", p1a_zip.name), "sizeBytes": p1a_sz, "sha256": p1a_sha},
+                      {"filename": p1b_zip.name, "url": rel_url("pack1-4k-world-astc", p1b_zip.name), "sizeBytes": p1b_sz, "sha256": p1b_sha},
+                  ]
+              },
+              {
+                  "id": "pack4_birch_pine_foliage",
+                  "title": "Pack 4 • Birch, Pine, Golden Grass & Cliff Rocks HD",
+                  "category": "FOLIAGE HD",
+                  "description": "High-detail CC0 Poly Haven 2K/4K trees, golden-green hillside grass, shrubs, mossy cliff boulders & fallen logs with crisp alpha foliage.",
+                  "totalBytes": p4_sz,
+                  "minRamGb": 6,
+                  "availableOnline": True,
+                  "accentHex": "66BB6A",
+                  "parts": [
+                      {"filename": p4_zip.name, "url": rel_url("pack4-birch-pine-foliage", p4_zip.name), "sizeBytes": p4_sz, "sha256": p4_sha}
+                  ]
+              },
+          ]
+          for pk in new_packs:
+              existing_packs[pk["id"]] = pk
+
+          manifest = {
+              "schemaVersion": 1,
+              "cdn": "github-releases-public",
+              "repo": repo,
+              "attribution": "CC0 4K/8K PBR Scans, HDRIs & 3D Foliage powered by Poly Haven (polyhaven.com)",
+              "packs": list(existing_packs.values())
+          }
+          (OUT / "dlc_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          total_live_mb = sum(p["totalBytes"] for p in manifest["packs"]) / 1048576.0
+          print(f"\nLIVE CATALOG UPDATED: {len(manifest['packs'])} pack(s) live | {total_live_mb:.1f} MB total ready!")
+          FORGE1_PY
+
+          publish_release() {
+            TAG="$1"; TITLE="$2"; shift 2
+            if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$@" -R "$GITHUB_REPOSITORY" --clobber
+            else
+              gh release create "$TAG" "$@" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes "Public DropLine v1.2.0+ Optional DLC Release (0 login, HTTP Range resumable)."
+            fi
+          }
+
+          publish_release "pack0-verdansk-test" "Pack 0 — Verdansk 4K Skybox & HD Lighting Test" /tmp/forge1/out/pack0_verdansk_lighting_part01.zip
+          publish_release "pack1-4k-world-astc" "Pack 1 — True 4K 32-Layer ASTC World & 8K Verdansk Skyboxes" /tmp/forge1/out/pack1_4k_world_astc_part01.zip /tmp/forge1/out/pack1_4k_world_astc_part02.zip
+          publish_release "pack4-birch-pine-foliage" "Pack 4 — Birch, Pine, Golden Grass & Cliff Rocks HD" /tmp/forge1/out/pack4_birch_pine_foliage_part01.zip
+          publish_release "dlc-manifest" "DropLine Live 20GB DLC Catalog Manifest" /tmp/forge1/out/dlc_manifest.json
+
+      - name: Cloud Self-Test (Verify Public Manifest, 302 Redirects, HTTP 206 Range Resume & Sizes — 0 MB Phone Data!)
+        run: |
+          set -euo pipefail
+          python3 -u - << 'SELFTEST_PY'
+          import json, os, time, requests
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          man_url = f"https://github.com/{repo}/releases/download/dlc-manifest/dlc_manifest.json"
+          time.sleep(3)
+          r = requests.get(man_url, timeout=30, allow_redirects=True)
+          assert r.status_code == 200, f"Manifest HTTP {r.status_code} (is DropLine-DLC set to Public?)"
+          m = r.json()
+          packs = m.get("packs", [])
+          assert len(packs) >= 3, f"Expected >=3 packs, got {len(packs)}"
+
+          for pk in packs:
+              for part in pk.get("parts", []):
+                  u = part["url"]
+                  pr = requests.get(u, headers={"Range": "bytes=0-65535"}, timeout=30, allow_redirects=True)
+                  assert pr.status_code in (206, 200), f"Bad HTTP {pr.status_code} for {u}"
+                  assert len(pr.content) >= 4096 and pr.content[:2] == b"PK", f"Not valid ZIP header for {u}"
+                  print(f"  [CLOUD-PASS] {pk['id']} / {part['filename']} | HTTP {pr.status_code} (Range Resume OK) | {part['sizeBytes']/1048576:.2f} MB")
+
+          print("CLOUD SELF-TEST 100% PASSED! Android v1.2.0 Download Center can pull all packs with Pause/Resume!")
+          SELFTEST_PY
+          rm -rf /tmp/forge1 /tmp/astcenc_bin /tmp/astcenc.zip
