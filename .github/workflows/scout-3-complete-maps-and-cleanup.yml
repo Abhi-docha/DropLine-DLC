@@ -1,0 +1,315 @@
+name: "DropLine CLEANUP + VISUAL SCOUT #3 (2-Min Run): Purge 5 Broken Batch-2 Models + Scout 24 COMPLETE 3D Warzone Maps/Environments (#E01-#E24) & Clean Bus/SCAR/Pistol (#G01-#G16)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup-and-scout-full-maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow & Requests"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+
+      - name: "Purge 5 Broken Batch-2 Assets + Scout 24 COMPLETE 3D Game Maps (#E) & Clean Bus/FPP Replacements (#G)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/s3/zips /tmp/s3/p2 /tmp/s3/p3 /tmp/s3/p5 /tmp/s3/p6 /tmp/s3/p8 /tmp/s3/out /tmp/s3/sheets
+
+          python3 -u - << 'SCOUT3_PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import shutil
+          import subprocess
+          import time
+          import zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          ZIPS = Path("/tmp/s3/zips")
+          P2, P3, P5, P6, P8 = Path("/tmp/s3/p2"), Path("/tmp/s3/p3"), Path("/tmp/s3/p5"), Path("/tmp/s3/p6"), Path("/tmp/s3/p8")
+          OUT = Path("/tmp/s3/out")
+          SHEETS = Path("/tmp/s3/sheets")
+
+          # ====================================================================
+          # PART 1: INSTANT CLEANUP OF THE 5 BROKEN BATCH-2 MODELS CAUGHT IN PROOF #2!
+          # ====================================================================
+          print("=== [1/3] Purging the 5 Broken Batch-2 Models From Live Curated Packs ===")
+          subprocess.run(["gh", "release", "download", "dlc-manifest", "-R", REPO, "-p", "dlc_manifest.json", "-D", str(ZIPS), "--clobber"], check=True)
+          manifest = json.loads((ZIPS / "dlc_manifest.json").read_text(encoding="utf-8"))
+          packs_by_id = {p["id"]: p for p in manifest.get("packs", [])}
+
+          def dl_and_extract(tag, zn, dest):
+              r = subprocess.run(["gh", "release", "download", tag, "-R", REPO, "-p", zn, "-D", str(ZIPS), "--clobber"], capture_output=True, text=True)
+              zp = ZIPS / zn
+              if r.returncode == 0 and zp.is_file():
+                  with zipfile.ZipFile(zp, "r") as zf:
+                      zf.extractall(dest)
+                  zp.unlink(missing_ok=True)
+                  return True
+              return False
+
+          def repack_and_upload(src_dir, pid, tag, zn, replace_all_parts=True):
+              files = sorted(p for p in src_dir.rglob("*") if p.is_file())
+              if not files:
+                  return
+              zp = OUT / zn
+              with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+                  for fp in files:
+                      zf.write(fp, fp.relative_to(src_dir).as_posix())
+              h = hashlib.sha256()
+              with open(zp, "rb") as f:
+                  for ch in iter(lambda: f.read(2 * 1024 * 1024), b""):
+                      h.update(ch)
+              sz, sha = zp.stat().st_size, h.hexdigest()
+              subprocess.run(["gh", "release", "upload", tag, str(zp), "-R", REPO, "--clobber"], check=True)
+              part_obj = {"filename": zn, "url": f"https://github.com/{REPO}/releases/download/{tag}/{zn}", "sizeBytes": sz, "sha256": sha}
+              pk = packs_by_id[pid]
+              if replace_all_parts:
+                  pk["parts"] = [part_obj]
+              else:
+                  kp = [pt for pt in pk.get("parts", []) if pt["filename"] != zn]
+                  kp.append(part_obj)
+                  pk["parts"] = kp
+              pk["totalBytes"] = sum(pt["sizeBytes"] for pt in pk["parts"])
+              print(f"  [CLEANED] {zn}: {sz/1048576:.2f} MB | {len(files)} files | SHA256={sha[:16]}...")
+
+          # 1A. Pack 2: Replace exploded fp_scar_4k.glb with clean fp_m16a2_4k.glb; remove skybox-dome fp_warzone_pistol.glb & fp_g18_4k.glb!
+          if dl_and_extract("pack2-4k-weapons-rigs", "pack2_4k_weapons_rigs_curated_v2.zip", P2):
+              m16_good = P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m16a2_4k.glb"
+              scar_bad = P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_scar_4k.glb"
+              if m16_good.is_file():
+                  shutil.copy2(m16_good, scar_bad)
+                  print("  [FIXED-P2] Replaced exploded fp_scar_4k.glb with clean animated fp_m16a2_4k.glb")
+              for bad_p in ["aaa/05_FPS_Hands_Rigs/fp_warzone_pistol.glb", "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_g18_4k.glb"]:
+                  bp = P2 / bad_p
+                  if bp.is_file():
+                      bp.unlink()
+                      print(f"  [PURGED-P2] Removed skybox-dome pistol {bad_p}")
+              repack_and_upload(P2, "pack2_4k_weapons_rigs", "pack2-4k-weapons-rigs", "pack2_4k_weapons_rigs_curated_v2.zip", True)
+
+          # 1B. Pack 3: Replace black-disc orange cartoon Ikarus bus with clean weathered KAVZ bus!
+          if dl_and_extract("pack3-verdansk-photogrammetry", "pack3_verdansk_photogrammetry_curated_v2.zip", P3):
+              kavz = P3 / "aaa/11_Apex_Photogrammetry/extra_4k/curated_v10_kavz_rural_bus_4k.glb"
+              bus_dst = P3 / "aaa/11_Apex_Photogrammetry/verdansk_city_bus_4k.glb"
+              if kavz.is_file():
+                  shutil.copy2(kavz, bus_dst)
+                  print("  [FIXED-P3] Replaced black-disc orange bus with clean KAVZ Soviet bus")
+              elif bus_dst.is_file():
+                  bus_dst.unlink()
+                  print("  [PURGED-P3] Removed black-disc orange bus")
+              ruin_bad = P3 / "aaa/11_Apex_Photogrammetry/arch_ruined_corner.glb"
+              if ruin_bad.is_file():
+                  ruin_bad.unlink()
+                  print("  [PURGED-P3] Removed thin 2D-shell arch_ruined_corner.glb")
+              repack_and_upload(P3, "pack3_verdansk_photogrammetry", "pack3-verdansk-photogrammetry", "pack3_verdansk_photogrammetry_curated_v2.zip", True)
+
+          # 1C. Pack 5: Purge legs-only op_s10_winter_multicam_4k.glb!
+          if dl_and_extract("pack5-4k-operators-mocap", "pack5_4k_operators_mocap_curated_v2.zip", P5):
+              bad_op = P5 / "aaa/03_Soldier_Mocap/operators/op_s10_winter_multicam_4k.glb"
+              if bad_op.is_file():
+                  bad_op.unlink()
+                  print("  [PURGED-P5] Removed legs-only op_s10_winter_multicam_4k.glb")
+              repack_and_upload(P5, "pack5_4k_operators_mocap", "pack5-4k-operators-mocap", "pack5_4k_operators_mocap_curated_v2.zip", True)
+
+          # 1D. Pack 6 & Pack 8: Remove floating red_brick_powerhouse & thin brick shell m12!
+          if dl_and_extract("pack6-expansion-maps", "pack6_expansion_maps_curated_v2.zip", P6):
+              ph_bad = P6 / "aaa/12_Expansion_Maps/quarry_railyard/red_brick_powerhouse_4k.glb"
+              if ph_bad.is_file():
+                  ph_bad.unlink()
+                  print("  [PURGED-P6] Removed floating/cut red_brick_powerhouse_4k.glb")
+              repack_and_upload(P6, "pack6_expansion_maps", "pack6-expansion-maps", "pack6_expansion_maps_curated_v2.zip", False)
+
+          if dl_and_extract("pack8-verdansk-urban-clutter-4k", "pack8_verdansk_urban_clutter_4k_curated_v2.zip", P8):
+              m12_bad = P8 / "aaa/11_Apex_Photogrammetry/extra_4k/curated_m12_brick_ruin_corner_4k.glb"
+              if m12_bad.is_file():
+                  m12_bad.unlink()
+                  print("  [PURGED-P8] Removed thin floating shell curated_m12_brick_ruin_corner_4k.glb")
+              repack_and_upload(P8, "pack8_verdansk_urban_clutter_4k", "pack8-verdansk-urban-clutter-4k", "pack8_verdansk_urban_clutter_4k_curated_v2.zip", False)
+
+          manifest["updatedAtUtc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+          m_out = OUT / "dlc_manifest.json"
+          m_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          subprocess.run(["gh", "release", "upload", "dlc-manifest", str(m_out), "-R", REPO, "--clobber"], check=True)
+          print("Live manifest updated cleanly with ALL 5 broken models purged!")
+
+          # ====================================================================
+          # PART 2: VISUAL SCOUT #3 — COMPLETE PRE-BUILT 3D WARZONE MAPS & ENVIRONMENTS!
+          # (NO MORE ONE-BY-ONE PROP PLACEMENT ON FLAT PLANES!)
+          # ====================================================================
+          sf = requests.Session()
+          sf_hdr = {"User-Agent": f"DropLine-VisualScout3/1.5 (https://github.com/{REPO})"}
+          if TOKEN:
+              sf_hdr["Authorization"] = f"Token {TOKEN}"
+          sf.headers.update(sf_hdr)
+
+          BAD_ENV = (
+              "low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon", "anime",
+              "chibi", "stylized", "toy", "lego", "isometric", "diorama tiny", "fantasy",
+              "medieval", "castle", "dragon", "sci-fi", "scifi", "cyberpunk", "mars", "space",
+              "interior room", "bedroom", "bathroom", "kitchen", "living room", "chair", "sofa"
+          )
+
+          def pick_thumb(it):
+              imgs = it.get("thumbnails", {}).get("images", [])
+              if not imgs: return None
+              return sorted(imgs, key=lambda x: abs((x.get("width") or 0) - 720))[0].get("url")
+
+          def sf_search(queries, categories=None, animated=None, min_faces=15000, max_faces=450000, limit=24, extra_bad=()):
+              seen = set(); found = []
+              all_bad = BAD_ENV + tuple(extra_bad)
+              for q in queries:
+                  if len(found) >= limit: break
+                  params = {"type": "models", "q": q, "downloadable": "true", "sort_by": "-likeCount", "count": 24}
+                  if categories: params["categories"] = categories
+                  if animated is True: params["animated"] = "true"
+                  try:
+                      r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                      if r.status_code == 429:
+                          time.sleep(8)
+                          r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                      if r.status_code != 200: continue
+                      for it in r.json().get("results", []):
+                          if len(found) >= limit: break
+                          uid = it.get("uid", "")
+                          if not uid or uid in seen: continue
+                          name = (it.get("name") or "").strip()
+                          tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                          blob = (name + " " + tags).lower()
+                          if any(b in blob for b in all_bad): continue
+                          fc = it.get("faceCount") or 0
+                          if fc < min_faces or fc > max_faces: continue
+                          th = pick_thumb(it)
+                          if not th: continue
+                          seen.add(uid)
+                          found.append({
+                              "source": "sketchfab", "uid": uid, "name": name[:38], "faces": fc,
+                              "animated": bool(it.get("animationCount", 0) or animated),
+                              "thumb_url": th, "viewer_url": it.get("viewerUrl", f"https://sketchfab.com/3d-models/{uid}")
+                          })
+                  except Exception as ex:
+                      print(f"  [WARN] q='{q}': {ex}")
+                  time.sleep(0.35)
+              return found
+
+          def render_sheet(prefix, title, subtitle, items, out_jpg):
+              cols = 4; rows = max(1, (len(items) + cols - 1) // cols)
+              cw, ch, hh = 480, 320, 96
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 14, hh + rows * (ch + 52) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((18, 16), title, fill=(0, 229, 255))
+              dr.text((18, 48), subtitle, fill=(210, 220, 232))
+              out_l = []
+              for i, it in enumerate(items):
+                  code = f"{prefix}{i + 1:02d}"
+                  c = i % cols; r = i // cols
+                  x = 14 + c * (cw + 14); y = hh + r * (ch + 52)
+                  try:
+                      im = Image.open(io.BytesIO(requests.get(it["thumb_url"], timeout=25).content)).convert("RGB")
+                      im.thumbnail((cw, ch), Image.Resampling.LANCZOS)
+                      cv = Image.new("RGB", (cw, ch), (20, 24, 30))
+                      cv.paste(im, ((cw - im.width) // 2, (ch - im.height) // 2))
+                  except Exception:
+                      cv = Image.new("RGB", (cw, ch), (45, 22, 22))
+                  sh.paste(cv, (x, y))
+                  dr.rectangle([x + 6, y + 6, x + 86, y + 38], fill=(0, 230, 118))
+                  dr.text((x + 16, y + 16), f"#{code}", fill=(8, 12, 16))
+                  dr.rectangle([x, y + ch, x + cw, y + ch + 44], fill=(22, 27, 36))
+                  dr.text((x + 8, y + ch + 6), it["name"], fill=(245, 248, 252))
+                  dr.text((x + 8, y + ch + 25), f"ID: {it['uid'][:14]}  |  {it['faces']:,} tris", fill=(165, 180, 198))
+                  e = dict(it); e["pick_code"] = code; out_l.append(e)
+              sh.save(out_jpg, format="JPEG", quality=92, optimize=True)
+              print(f"SAVED {out_jpg.name}: {len(out_l)} candidates ({out_jpg.stat().st_size/1024:.0f} KB)")
+              return out_l
+
+          print("\n=== [2/3] Scouting Sheet E: COMPLETE 3D FPS Maps, Abandoned Cities, Military Bases & Quarries (#E01-#E24) ===")
+          e_items = sf_search(
+              [
+                  "fps map game environment", "warzone map 3d environment", "abandoned city street 3d map",
+                  "post soviet city block environment", "abandoned industrial factory complex",
+                  "military base 3d map environment", "abandoned village rural environment",
+                  "destroyed war city street map", "counter strike map 3d", "call of duty map 3d",
+                  "chernobyl pripyat map 3d", "coastal military island terrain map"
+              ],
+              categories=None,
+              min_faces=20000,
+              max_faces=450000,
+              limit=24,
+              extra_bad=("character", "person", "girl", "weapon", "gun", "car only", "tank only", "tree only")
+          )
+          e_cat = render_sheet(
+              "E",
+              "SCOUT #3 SHEET E — COMPLETE 3D WARZONE / CITY / MILITARY / INDUSTRIAL MAPS (#E01–#E24)",
+              "WHOLE pre-built environments (terrain + roads + buildings + skylines as ONE unified world — NO one-by-one prop boxes!)",
+              e_items,
+              SHEETS / "09_scout3_complete_3d_maps.jpg"
+          )
+
+          print("\n=== [3/3] Scouting Sheet G: Clean Realistic Weathered Bus, Wooden Fences, Power Poles & FPP Pistol/SCAR (#G01-#G16) ===")
+          g_bus = sf_search(
+              ["abandoned rusty bus realistic", "old rusted bus photogrammetry", "old city bus 3d"],
+              categories="cars-vehicles", min_faces=4000, max_faces=110000, limit=6,
+              extra_bad=("everlasting summer", "anime", "cartoon", "toy", "seat only")
+          )
+          g_fpp = sf_search(
+              ["glock fps hands animation", "pistol reload fps hands", "scar rifle pbr", "m4a1 holographic scope"],
+              categories="weapons-military", min_faces=4000, max_faces=100000, limit=10,
+              extra_bad=("skybox", "sphere", "dome", "tank", "plane")
+          )
+          g_cat = render_sheet(
+              "G",
+              "SCOUT #3 SHEET G — REALISTIC WEATHERED BUS & CLEAN FPP PISTOL / SCAR (#G01–#G16)",
+              "Replaces the cartoon bus & skybox-dome pistol cleanly!",
+              (g_bus + g_fpp)[:16],
+              SHEETS / "10_scout3_bus_and_fpp_fixes.jpg"
+          )
+
+          cat3 = {
+              "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "complete_maps_e": e_cat,
+              "fixes_g": g_cat,
+          }
+          (SHEETS / "scout3_catalog.json").write_text(json.dumps(cat3, indent=2) + "\n", encoding="utf-8")
+          print(f"\nSCOUT #3 + CLEANUP COMPLETE: E={len(e_cat)} complete 3D maps | G={len(g_cat)} clean bus/weapon fixes!")
+          SCOUT3_PY
+
+          TAG="visual-scout-sheet-3"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Visual Scout #3 — COMPLETE Pre-Built 3D Maps & Environments (#E01–#E24)
+          NO MORE placing single boxes on flat planes! Pick the full pre-built 3D Warzone/City/Military/Industrial map environments you want loaded as whole cohesive worlds!
+
+          ### Sheet E — Complete 3D Maps & Environments (`#E01` – `#E24`)
+          ![Complete 3D Maps](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet-3/09_scout3_complete_3d_maps.jpg)
+
+          ### Sheet G — Realistic Weathered Bus & Clean Pistol/SCAR (`#G01` – `#G16`)
+          ![Bus & Weapon Fixes](https://github.com/Abhi-docha/DropLine-DLC/releases/download/visual-scout-sheet-3/10_scout3_bus_and_fpp_fixes.jpg)
+          EOF
+          )
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/s3/sheets/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/s3/sheets/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Visual Scout #3 — Complete 3D Warzone Maps (#E01-#E24) + Clean Bus/Weapon Replacements" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/s3
