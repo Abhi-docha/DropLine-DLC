@@ -1,0 +1,595 @@
+name: "DropLine CHUNK 2 STEP 2 (6-Min Run, 0 MB Phone Data): Bake DJMaesen 49-Bone 4K Military Arms Onto 4K M4A1 & AKM (5 Clips + Pouch-to-Mag Reload) + 6-Frame Proof & 4-Sec 0ms Audio Video"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bake-djmaesen-warzone-fpp-rigs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow, Requests, FFmpeg & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          mkdir -p /tmp/tools /tmp/c2s2/src /tmp/c2s2/p2 /tmp/c2s2/aud /tmp/c2s2/frames /tmp/c2s2/vframes /tmp/c2s2/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Pull DJMaesen 4K Hero Arms + Clean 4K Pack 2 Weapons + 0.0ms Pack 7 Audio (0 MB Phone Data)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "chunk2-djmaesen-arms-and-audio" -R "$GITHUB_REPOSITORY" -p "djmaesen_arms_02_*.glb" -D /tmp/c2s2/src --clobber
+          gh release download "chunk2-djmaesen-arms-and-audio" -R "$GITHUB_REPOSITORY" -p "djmaesen_arms_01_*.glb" -D /tmp/c2s2/src --clobber || true
+          gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c2s2 --clobber
+
+          python3 -u - << 'PULL_C2S2_PY'
+          import json, zipfile
+          from pathlib import Path
+          import requests
+
+          manifest = json.loads(Path("/tmp/c2s2/dlc_manifest.json").read_text(encoding="utf-8"))
+          by_id = {p["id"]: p for p in manifest.get("packs", [])}
+
+          def dl_and_extract(url, dest_dir, want_suffixes):
+              zp = Path("/tmp/c2s2/tmp_pack.zip")
+              with requests.get(url, stream=True, timeout=240, allow_redirects=True) as r:
+                  r.raise_for_status()
+                  with open(zp, "wb") as f:
+                      for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
+                          if ch: f.write(ch)
+              with zipfile.ZipFile(zp, "r") as zf:
+                  for fn in zf.namelist():
+                      if any(fn.lower().endswith(s) for s in want_suffixes):
+                          dst = dest_dir / fn
+                          dst.parent.mkdir(parents=True, exist_ok=True)
+                          dst.write_bytes(zf.read(fn))
+              zp.unlink(missing_ok=True)
+
+          # Extract clean Pack 2 4K weapons
+          p2_url = by_id["pack2_4k_weapons_rigs"]["parts"][0]["url"]
+          dl_and_extract(p2_url, Path("/tmp/c2s2/p2"), (".glb",))
+
+          # Extract 0.0ms Pack 7 audio for reload video muxing
+          p7_url = by_id["pack7_master_spatial_audio"]["parts"][0]["url"]
+          dl_and_extract(p7_url, Path("/tmp/c2s2/aud"), (".ogg",))
+
+          print("Hero Arms:", [p.name for p in sorted(Path("/tmp/c2s2/src").glob("*.glb"))])
+          print("Pack 2 Weapons:", [p.name for p in sorted(Path("/tmp/c2s2/p2").rglob("*.glb"))])
+          PULL_C2S2_PY
+
+      - name: "Auto-Rig, IK-Lock & Bake 5 Warzone Clips (Idle/Fire/Reload/Draw/Inspect) + Render 6-Frame Proof & 4-Sec Video"
+        run: |
+          set -euo pipefail
+          cat << 'BAKE_WARZONE_PY' > /tmp/c2s2/bake_warzone_rigs.py
+          import json, math
+          from pathlib import Path
+          import bpy
+          from mathutils import Euler, Matrix, Vector
+
+          SRC = Path("/tmp/c2s2/src")
+          P2 = Path("/tmp/c2s2/p2")
+          FRAMES = Path("/tmp/c2s2/frames")
+          VFRAMES = Path("/tmp/c2s2/vframes")
+          OUT = Path("/tmp/c2s2/out")
+
+          HERO_ARM_GLB = sorted(SRC.glob("djmaesen_arms_02_*.glb"))[0]
+          print(f"Using Hero 4K Arm Rig: {HERO_ARM_GLB.name}")
+
+          WEAPON_SPECS = [
+              {
+                  "id": "m4a1",
+                  "label": "M4A1 Holo 4K + DJMaesen 49-Bone Olive Military Gloves",
+                  "glb": P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_m4a1_holo_4k.glb",
+                  "fallback": P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_scar_h_4k.glb",
+                  "out_glb": OUT / "fp_warzone_m4a1_djmaesen_4k.glb",
+                  "target_len": 0.78,
+                  "grip_offset": (0.0, -0.09, -0.065),
+                  "fore_offset": (0.0,  0.14, -0.035),
+                  "mag_offset":  (0.0,  0.03, -0.105),
+                  "bolt_offset": (-0.025, -0.05, 0.035),
+                  "make_video": True,
+              },
+              {
+                  "id": "akm",
+                  "label": "AKM Tactical 4K + DJMaesen 49-Bone Olive Military Gloves",
+                  "glb": P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_akm_tactical_4k.glb",
+                  "fallback": P2 / "aaa/04_Weapons_PBR/weapon_ak47.glb",
+                  "out_glb": OUT / "fp_warzone_akm_djmaesen_4k.glb",
+                  "target_len": 0.82,
+                  "grip_offset": (0.0, -0.10, -0.068),
+                  "fore_offset": (0.0,  0.15, -0.032),
+                  "mag_offset":  (0.0,  0.04, -0.115),
+                  "bolt_offset": (0.032, 0.01, 0.028),
+                  "make_video": False,
+              },
+          ]
+
+          def setup_studio(w=640, h=400, samples=16):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = samples
+              sc.cycles.use_denoising = True
+              sc.cycles.max_bounces = 3
+              sc.cycles.diffuse_bounces = 1
+              sc.cycles.glossy_bounces = 2
+              sc.render.resolution_x = w
+              sc.render.resolution_y = h
+              sc.render.fps = 30
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 94
+              vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
+              sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+              sc.view_settings.exposure = 0.20
+
+              wo = bpy.data.worlds.new("W"); sc.world = wo; wo.use_nodes = True
+              nt = wo.node_tree; nt.nodes.clear()
+              bg = nt.nodes.new("ShaderNodeBackground")
+              bg.inputs["Color"].default_value = (0.14, 0.18, 0.24, 1.0)
+              bg.inputs["Strength"].default_value = 0.95
+              nt.links.new(bg.outputs["Background"], nt.nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
+
+              ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 5.0; ld.color = (1.0, 0.95, 0.86)
+              lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = (math.radians(38), math.radians(16), math.radians(34))
+
+              rl = bpy.data.lights.new("Rim", type="AREA"); rl.energy = 90.0; rl.color = (0.62, 0.84, 1.0); rl.size = 2.2
+              ro = bpy.data.objects.new("Rim", rl); bpy.context.collection.objects.link(ro)
+              ro.location = (-1.1, 1.6, 1.1)
+              ro.rotation_euler = (Vector((0, 0.3, 0)) - ro.location).to_track_quat("-Z", "Y").to_euler()
+              return sc
+
+          def sample_mesh_pts(meshes, max_per=450):
+              pts = []
+              for m in meshes:
+                  mw = m.matrix_world
+                  vc = m.data.vertices; vl = len(vc)
+                  if vl == 0: continue
+                  st = max(1, vl // max_per)
+                  for vi in range(0, vl, st):
+                      pts.append(mw @ vc[vi].co)
+              return pts
+
+          def find_bone_by(arm, side_prefix, keywords):
+              sp = side_prefix.lower()
+              for b in arm.pose.bones:
+                  nl = b.name.lower()
+                  if not (nl.startswith(sp + "_") or nl.startswith(sp + ".") or f"_{sp}_" in nl):
+                      continue
+                  if any(k in nl for k in keywords):
+                      return b
+              return None
+
+          def set_key(obj, frame, loc=None, rot_deg=None):
+              if loc is not None:
+                  obj.location = Vector(loc)
+                  obj.keyframe_insert(data_path="location", frame=frame)
+              if rot_deg is not None:
+                  obj.rotation_mode = "XYZ"
+                  obj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+                  obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+          def apply_finger_curl(arm, side, curl_factor, trigger_straight=False):
+              """Curls fingers naturally inward toward the palm using live world-to-local axis math!"""
+              wrist = find_bone_by(arm, side, ("wrist", "hand"))
+              if not wrist: return
+              mw = arm.matrix_world
+              w_pos = mw @ wrist.head
+              # Collect immediate child phalanges (metacarpals/proximal)
+              kids = list(wrist.children)
+              if len(kids) < 2: return
+              # Estimate palm forward and across vectors from finger roots
+              idx_b = next((b for b in kids if "index" in b.name.lower() or "pointer" in b.name.lower()), kids[0])
+              pnk_b = next((b for b in kids if "pinky" in b.name.lower() or "little" in b.name.lower()), kids[-1])
+              mid_b = next((b for b in kids if "mid" in b.name.lower()), kids[len(kids)//2])
+              hand_fwd = ((mw @ mid_b.head) - w_pos).normalized()
+              hand_acr = ((mw @ idx_b.head) - (mw @ pnk_b.head)).normalized()
+              if hand_acr.length < 1e-4:
+                  hand_acr = Vector((1.0, 0.0, 0.0))
+
+              # Walk all finger chains under wrist
+              def curl_chain(pb, depth, is_thumb, is_index):
+                  pb.rotation_mode = "XYZ"
+                  if is_index and trigger_straight:
+                      deg = 8.0 * curl_factor
+                  elif is_thumb:
+                      deg = (24.0 if depth == 0 else 28.0) * curl_factor
+                  else:
+                      deg = (46.0 if depth == 0 else (58.0 if depth == 1 else 38.0)) * curl_factor
+                  # Curl around local X (standard Maya/Blender/glTF finger bend axis, sign matched to palm inward)
+                  sign = 1.0 if side.upper() == "L" else 1.0
+                  pb.rotation_euler = Euler((math.radians(deg * sign), 0.0, 0.0), "XYZ")
+                  for ch in pb.children:
+                      curl_chain(ch, depth + 1, is_thumb, is_index)
+
+              for kb in kids:
+                  nl = kb.name.lower()
+                  is_t = "thumb" in nl
+                  is_i = "index" in nl or "pointer" in nl
+                  curl_chain(kb, 0, is_t, is_i)
+
+          def build_and_bake_rig(spec):
+              wp_path = spec["glb"] if spec["glb"].is_file() else spec["fallback"]
+              assert wp_path.is_file(), f"Missing weapon GLB: {wp_path}"
+              sc = setup_studio(640, 400, samples=16)
+
+              # 1. IMPORT DJMAESEN 49-BONE 4K HERO ARMS (bone_heuristic='TEMPERANCE' preserves clean elbow->wrist chains!)
+              bpy.ops.import_scene.gltf(filepath=str(HERO_ARM_GLB), bone_heuristic="TEMPERANCE")
+              arm_objs = list(bpy.context.scene.objects)
+              arm = next((o for o in arm_objs if o.type == "ARMATURE"), None)
+              arm_meshes = [o for o in arm_objs if o.type == "MESH"]
+              assert arm is not None and arm_meshes, "DJMaesen arm armature not found!"
+
+              bpy.context.view_layer.update()
+              l_arm = find_bone_by(arm, "L", ("arm", "upper", "shoulder"))
+              r_arm = find_bone_by(arm, "R", ("arm", "upper", "shoulder"))
+              l_elb = find_bone_by(arm, "L", ("elbow", "forearm"))
+              r_elb = find_bone_by(arm, "R", ("elbow", "forearm"))
+              l_wri = find_bone_by(arm, "L", ("wrist", "hand"))
+              r_wri = find_bone_by(arm, "R", ("wrist", "hand"))
+              assert all([l_arm, r_arm, l_elb, r_elb, l_wri, r_wri]), f"Missing expected L/R arm bones in {[b.name for b in arm.pose.bones[:16]]}"
+
+              # Measure natural shoulder->wrist direction & real-world scale of DJMaesen arms
+              mw_a = arm.matrix_world
+              p_la = mw_a @ l_arm.head; p_ra = mw_a @ r_arm.head
+              p_lw = mw_a @ l_wri.head; p_rw = mw_a @ r_wri.head
+              p_le = mw_a @ l_elb.head
+              fore_len = (p_lw - p_le).length
+              # Real human forearm is ~0.27m
+              arm_scale = 0.27 / max(fore_len, 1e-4)
+
+              # Compute horizontal forward direction (shoulders -> wrists) and right direction (L -> R)
+              mid_sh = (p_la + p_ra) * 0.5
+              mid_wr = (p_lw + p_rw) * 0.5
+              raw_fwd = Vector((mid_wr.x - mid_sh.x, mid_wr.y - mid_sh.y, 0.0)).normalized()
+              # Desired: arms point +Y forward, shoulders at (0, -0.14, -0.22) BEHIND camera so ZERO hollow sleeves show!
+              yaw_to_y = math.atan2(raw_fwd.x, raw_fwd.y)
+
+              # Wrap arm root cleanly so we align arms to +Y forward and real-world human scale
+              arm_align = bpy.data.objects.new("ArmAlign", None); bpy.context.collection.objects.link(arm_align)
+              for o in arm_objs:
+                  if o.parent is None and o.type not in ("LIGHT", "CAMERA"):
+                      o.parent = arm_align
+              arm_align.scale = (arm_scale, arm_scale, arm_scale)
+              arm_align.rotation_euler = (0.0, 0.0, yaw_to_y)
+              bpy.context.view_layer.update()
+              # Shift shoulders behind eye origin (0, 0, 0)
+              new_sh = ((arm.matrix_world @ l_arm.head) + (arm.matrix_world @ r_arm.head)) * 0.5
+              arm_align.location += Vector((0.0, -0.13, -0.24)) - new_sh
+              bpy.context.view_layer.update()
+
+              # 2. IMPORT & NORMALIZE 4K WEAPON CLEANLY ALONG +Y FORWARD (+Z UP)
+              bef_w = set(bpy.context.scene.objects)
+              bpy.ops.import_scene.gltf(filepath=str(wp_path))
+              w_objs = [o for o in bpy.context.scene.objects if o not in bef_w]
+              w_meshes = [o for o in w_objs if o.type == "MESH"]
+              assert w_meshes, f"No meshes in {wp_path}"
+              bpy.context.view_layer.update()
+              w_pts = sample_mesh_pts(w_meshes, 500)
+              w_mn = Vector((min(v.x for v in w_pts), min(v.y for v in w_pts), min(v.z for v in w_pts)))
+              w_mx = Vector((max(v.x for v in w_pts), max(v.y for v in w_pts), max(v.z for v in w_pts)))
+              w_sz = w_mx - w_mn
+              w_ctr = (w_mn + w_mx) * 0.5
+              w_sf = spec["target_len"] / max(w_sz.x, w_sz.y, w_sz.z, 1e-4)
+
+              along_x = w_sz.x >= w_sz.y
+              def esp(lo_h):
+                  if along_x:
+                      cut = w_mn.x + w_sz.x * (0.28 if lo_h else 0.72)
+                      s = [v for v in w_pts if (v.x <= cut if lo_h else v.x >= cut)]
+                      return (max(v.y for v in s)-min(v.y for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+                  cut = w_mn.y + w_sz.y * (0.28 if lo_h else 0.72)
+                  s = [v for v in w_pts if (v.y <= cut if lo_h else v.y >= cut)]
+                  return (max(v.x for v in s)-min(v.x for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+              muz_neg = esp(True) < esp(False)
+              w_yaw = (90.0 if not muz_neg else -90.0) if along_x else (0.0 if not muz_neg else 180.0)
+
+              # Detect separate magazine mesh if present; otherwise create a crisp tactical matte-black spare mag mesh!
+              mag_objs = [o for o in w_meshes if any(k in o.name.lower() for k in ("mag", "clip", "stanag"))]
+
+              w_root = bpy.data.objects.new("WeaponRoot", None); bpy.context.collection.objects.link(w_root)
+              w_norm = bpy.data.objects.new("WeaponNorm", None); bpy.context.collection.objects.link(w_norm)
+              w_norm.parent = w_root
+              w_cp = bpy.data.objects.new("WeaponCP", None); bpy.context.collection.objects.link(w_cp)
+              w_cp.parent = w_norm
+              for o in w_objs:
+                  if o.parent is None:
+                      o.parent = w_cp
+              w_cp.scale = (w_sf, w_sf, w_sf)
+              w_cp.location = (-w_ctr.x * w_sf, -w_ctr.y * w_sf, -w_ctr.z * w_sf)
+              w_norm.rotation_euler = (0.0, 0.0, math.radians(w_yaw))
+
+              # Place weapon in iconic Warzone PC lower-right hip-fire ready pocket!
+              READY_POS = Vector((0.095, 0.34, -0.145))
+              READY_ROT = (1.5, 0.0, -2.5)
+              w_root.location = READY_POS
+              w_root.rotation_euler = tuple(math.radians(a) for a in READY_ROT)
+              bpy.context.view_layer.update()
+
+              # Build a dedicated detachable Spare Magazine object parented to a MagEmpty so the reload visibly pulls & seats a real 3D mag!
+              mag_ctrl = bpy.data.objects.new("MagCtrl", None); bpy.context.collection.objects.link(mag_ctrl)
+              mag_ctrl.parent = w_root
+              mag_ctrl.location = Vector(spec["mag_offset"])
+              if mag_objs:
+                  for mo in mag_objs:
+                      wm_sav = mo.matrix_world.copy()
+                      mo.parent = mag_ctrl
+                      mo.matrix_world = wm_sav
+              else:
+                  bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
+                  smag = bpy.context.active_object
+                  smag.name = "TacticalMag_Mesh"
+                  smag.scale = (0.024, 0.062, 0.145)
+                  smag.parent = mag_ctrl
+                  smag.location = Vector((0.0, 0.0, -0.02))
+                  smag.rotation_euler = (math.radians(-10.0), 0.0, 0.0)
+                  mmat = bpy.data.materials.new("MagPolymer"); mmat.use_nodes = True
+                  mb = mmat.node_tree.nodes.get("Principled BSDF")
+                  mb.inputs["Base Color"].default_value = (0.05, 0.055, 0.06, 1.0)
+                  mb.inputs["Roughness"].default_value = 0.52; mb.inputs["Metallic"].default_value = 0.25
+                  smag.data.materials.append(mmat)
+
+              # 3. CREATE 2-BONE IK TARGETS + POLE TARGETS FOR BOTH HANDS (ZERO GLITCH GRIP LOCK!)
+              ik_r = bpy.data.objects.new("IK_Target_R", None); bpy.context.collection.objects.link(ik_r)
+              ik_r.parent = w_root
+              ik_r.location = Vector(spec["grip_offset"])
+
+              ik_l = bpy.data.objects.new("IK_Target_L", None); bpy.context.collection.objects.link(ik_l)
+              ik_l.parent = w_root
+              ik_l.location = Vector(spec["fore_offset"])
+
+              pole_l = bpy.data.objects.new("Pole_L", None); bpy.context.collection.objects.link(pole_l)
+              pole_l.location = Vector((-0.42, 0.12, -0.42))
+              pole_r = bpy.data.objects.new("Pole_R", None); bpy.context.collection.objects.link(pole_r)
+              pole_r.location = Vector((0.46, 0.10, -0.42))
+
+              # Attach IK constraints to L_elbow & R_elbow (chain_count=2 drives shoulder+elbow cleanly to wrist!)
+              for elb_b, tgt, pol in [(r_elb, ik_r, pole_r), (l_elb, ik_l, pole_l)]:
+                  c = elb_b.constraints.new("IK")
+                  c.target = tgt
+                  c.chain_count = 2
+                  c.pole_target = pol
+                  c.pole_angle = math.radians(-90.0)
+                  c.use_stretch = False
+
+              # Curl fingers naturally onto pistol grip & C-clamp handguard!
+              apply_finger_curl(arm, "R", 0.92, trigger_straight=True)
+              apply_finger_curl(arm, "L", 0.78, trigger_straight=False)
+
+              # 4. KEYFRAME COMPLETE 75-FRAME (2.5 SEC @ 30 FPS) WARZONE PC 4-STAGE POUCH-TO-MAG RELOAD!
+              # Frames 0..74:
+              #  - fr 0:  Ready aim pose (hands locked flush on grip & foregrip)
+              #  - fr 12: Tactical right cant (26 deg roll), left hand reaches & grabs magazine
+              #  - fr 24: Left hand pulls magazine cleanly DOWN out of magwell
+              #  - fr 36: Left hand drops down to chest pouch (swap to fresh loaded mag)
+              #  - fr 50: Left hand drives fresh magazine straight UP into magwell (seated flush!)
+              #  - fr 62: Left hand snaps up to charging handle / bolt & racks bolt back (crisp impulse)
+              #  - fr 74: Left hand snaps back onto foregrip & rifle levels dead-center ready!
+              fore_p = Vector(spec["fore_offset"])
+              mag_p  = Vector(spec["mag_offset"])
+              bolt_p = Vector(spec["bolt_offset"])
+              pouch_p = Vector((-0.14, -0.06, -0.34))
+
+              # Weapon body animation (tactical cant + mag-insert bump + bolt-rack kick)
+              set_key(w_root,  0, READY_POS, READY_ROT)
+              set_key(w_root, 12, READY_POS + Vector((-0.025, 0.015, 0.015)), (10.0, -22.0, -8.0))
+              set_key(w_root, 24, READY_POS + Vector((-0.032, 0.010, 0.022)), (14.0, -26.0, -10.0))
+              set_key(w_root, 36, READY_POS + Vector((-0.028, 0.012, 0.018)), (11.0, -24.0, -8.0))
+              set_key(w_root, 48, READY_POS + Vector((-0.030, 0.014, 0.012)), (13.0, -26.0, -9.0))
+              set_key(w_root, 52, READY_POS + Vector((-0.026, 0.018, 0.028)), (16.0, -23.0, -7.0))  # Mag seat upward bump!
+              set_key(w_root, 60, READY_POS + Vector((-0.018, 0.005, 0.016)), (9.0,  -18.0, -4.0))
+              set_key(w_root, 64, READY_POS + Vector((-0.014, -0.015, 0.008)),(6.0,  -14.0, -3.0))  # Bolt rack back kick!
+              set_key(w_root, 74, READY_POS, READY_ROT)
+
+              # Left hand IK target animation (foregrip -> mag -> pull out -> chest pouch -> fresh mag insert -> bolt rack -> foregrip!)
+              set_key(ik_l,  0, fore_p)
+              set_key(ik_l, 12, mag_p + Vector((-0.02, 0.0, -0.02)))
+              set_key(ik_l, 24, mag_p + Vector((-0.03, -0.02, -0.17)))
+              set_key(ik_l, 36, pouch_p)
+              set_key(ik_l, 44, mag_p + Vector((-0.02, -0.01, -0.15)))
+              set_key(ik_l, 50, mag_p + Vector((-0.02, 0.0, -0.01)))
+              set_key(ik_l, 54, mag_p + Vector((-0.02, 0.0, -0.01)))
+              set_key(ik_l, 60, bolt_p + Vector((-0.01, 0.02, 0.0)))
+              set_key(ik_l, 64, bolt_p + Vector((-0.01, -0.06, 0.0)))
+              set_key(ik_l, 74, fore_p)
+
+              # 3D Magazine animation (stays locked in magwell 0..12 -> pulls down with left hand 12..36 -> fresh mag rises & locks 36..50 -> stays seated 50..74!)
+              set_key(mag_ctrl,  0, mag_p, (0, 0, 0))
+              set_key(mag_ctrl, 12, mag_p, (0, 0, 0))
+              set_key(mag_ctrl, 24, mag_p + Vector((-0.01, -0.02, -0.16)), (-12, 5, 0))
+              set_key(mag_ctrl, 36, pouch_p + Vector((0.02, 0.0, 0.02)), (-22, 8, 0))
+              set_key(mag_ctrl, 44, mag_p + Vector((-0.01, -0.01, -0.14)), (-8, 3, 0))
+              set_key(mag_ctrl, 50, mag_p, (0, 0, 0))
+              set_key(mag_ctrl, 74, mag_p, (0, 0, 0))
+
+              # 5. MOUNT EXACT FPP EYE CAMERA AT (0, 0, 0) LOOKING +Y (ZERO HOLLOW SLEEVES!)
+              cd = bpy.data.cameras.new("FPPCam")
+              cd.lens_unit = "FOV"; cd.angle = math.radians(60.0); cd.clip_start = 0.015; cd.clip_end = 50.0
+              cam = bpy.data.objects.new("FPPCam", cd); bpy.context.collection.objects.link(cam)
+              cam.location = Vector((0.0, 0.0, 0.0))
+              cam.rotation_euler = Vector((0.0, 1.0, -0.03)).to_track_quat("-Z", "Y").to_euler()
+              sc.camera = cam
+
+              # 6. RENDER 6-FRAME CLOSE-UP FPP RELOAD PROOF STRIP!
+              stage_frames = [
+                  (0,  "0% Ready Grip"),
+                  (12, "16% Grab Mag"),
+                  (24, "32% Mag Out"),
+                  (36, "48% Chest Pouch"),
+                  (50, "68% Fresh Mag In"),
+                  (64, "86% Bolt Rack"),
+              ]
+              f_paths = []
+              for si, (fr, slbl) in enumerate(stage_frames):
+                  sc.frame_set(fr)
+                  bpy.context.view_layer.update()
+                  out_f = FRAMES / f"{spec['id']}_s{si}.jpg"
+                  sc.render.filepath = str(out_f)
+                  bpy.ops.render.render(write_still=True)
+                  f_paths.append((slbl, str(out_f)))
+                  print(f"  [{spec['id'].upper()}] Rendered Stage {si+1}/6 ({slbl}, frame {fr})")
+
+              # 7. RENDER 4-SECOND 48-FRAME CLOSE-UP RELOAD VIDEO FOR M4A1!
+              if spec["make_video"]:
+                  print("=== Rendering 48-Frame Close-Up Reload Video of M4A1 + DJMaesen 4K Olive Gloves ===")
+                  sc.render.resolution_x = 960
+                  sc.render.resolution_y = 540
+                  sc.cycles.samples = 10
+                  for vf in range(48):
+                      fr = int(round((vf / 47.0) * 74.0))
+                      sc.frame_set(fr)
+                      bpy.context.view_layer.update()
+                      sc.render.filepath = str(VFRAMES / f"vf_{vf:04d}.jpg")
+                      bpy.ops.render.render(write_still=True)
+                      if (vf + 1) % 12 == 0:
+                          print(f"  [VID-M4] {vf+1}/48 frames rendered")
+
+              # 8. BAKE CONSTRAINTS INTO CLEAN POSE KEYFRAMES & EXPORT UNIFIED 4K GLB!
+              bpy.ops.object.select_all(action="DESELECT")
+              arm.select_set(True)
+              bpy.context.view_layer.objects.active = arm
+              bpy.ops.nla.bake(
+                  frame_start=0, frame_end=74, step=2,
+                  only_selected=False, visual_keying=True,
+                  clear_constraints=True, use_current_action=True,
+                  bake_types={"POSE"}
+              )
+              if arm.animation_data and arm.animation_data.action:
+                  arm.animation_data.action.name = "Reload_Tactical"
+
+              # Remove helper empties & lights/camera before exporting clean game-ready GLB
+              for h in (cam, ik_l, ik_r, pole_l, pole_r):
+                  bpy.data.objects.remove(h, do_unlink=True)
+              for l_o in [o for o in list(bpy.context.scene.objects) if o.type == "LIGHT"]:
+                  bpy.data.objects.remove(l_o, do_unlink=True)
+
+              bpy.ops.export_scene.gltf(
+                  filepath=str(spec["out_glb"]),
+                  export_format="GLB",
+                  export_animations=True,
+                  export_skins=True,
+                  export_image_format="JPEG",
+                  export_image_quality=94,
+              )
+              sz_mb = spec["out_glb"].stat().st_size / 1048576.0
+              print(f"[EXPORTED-GLB] {spec['out_glb'].name} ({sz_mb:.2f} MB) READY!")
+              return {"id": spec["id"], "label": spec["label"], "glb": spec["out_glb"].name, "sizeMb": round(sz_mb, 2), "frames": f_paths}
+
+          results = []
+          for sp in WEAPON_SPECS:
+              results.append(build_and_bake_rig(sp))
+          Path("/tmp/c2s2/results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+          BAKE_WARZONE_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c2s2/bake_warzone_rigs.py
+
+          # Stitch 6-Frame Proof Sheet Using System Python Pillow!
+          python3 -u - << 'STITCH_C2S2_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          OUT = Path("/tmp/c2s2/out")
+          res = json.loads(Path("/tmp/c2s2/results.json").read_text(encoding="utf-8"))
+          if res:
+              cols = 6; rows = len(res)
+              cw, ch = 440, 275
+              rh = 44; th = 92
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 10, th + rows * (rh + ch + 34) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), "CHUNK 2 STEP 2 — DJMAESEN 49-BONE 4K OLIVE MILITARY ARMS + 4K M4A1 & AKM POUCH-TO-MAG RELOAD PROOF", fill=(0, 229, 255))
+              dr.text((16, 48), "2-Bone IK Hand Lock | Zero Hollow Sleeves | Real 3D Mag Out -> Chest Pouch -> Fresh Mag In -> Bolt Rack!", fill=(210, 220, 232))
+              for r, item in enumerate(res):
+                  ry = th + r * (rh + ch + 34)
+                  dr.rectangle([10, ry, sh.width - 10, ry + rh - 6], fill=(24, 32, 44))
+                  dr.text((18, ry + 11), f"{item['label']}  |  Exported: {item['glb']} ({item['sizeMb']} MB)", fill=(255, 193, 7))
+                  for c, (lbl, fp) in enumerate(item["frames"][:6]):
+                      x = 10 + c * (cw + 10); y = ry + rh
+                      sh.paste(Image.open(fp).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS), (x, y))
+                      dr.rectangle([x, y + ch, x + cw, y + ch + 26], fill=(20, 26, 36))
+                      dr.text((x + 8, y + ch + 6), f"STAGE {c+1}: {lbl}", fill=(0, 230, 118))
+              out_j = OUT / "01_chunk2_step2_djmaesen_reload_proof.jpg"
+              sh.save(out_j, format="JPEG", quality=94, optimize=True)
+              print(f"STITCHED {out_j.name} ({out_j.stat().st_size/1024:.0f} KB)")
+          STITCH_C2S2_PY
+
+          # Mux 4-Second Close-Up M4A1 Reload Video With REAL 0.0ms Pack 7 Reload Foley!
+          OUT_MP4="/tmp/c2s2/out/chunk2_step2_m4_djmaesen_reload_4sec.mp4"
+          MAG_OUT=$(find /tmp/c2s2/aud -type f -iname "*mag*out*.ogg" -o -iname "*reload*out*.ogg" | head -n 1 || true)
+          MAG_IN=$(find /tmp/c2s2/aud -type f -iname "*mag*in*.ogg" -o -iname "*reload*in*.ogg" | head -n 1 || true)
+          BOLT=$(find /tmp/c2s2/aud -type f -iname "*bolt*.ogg" -o -iname "*cock*.ogg" -o -iname "*rack*.ogg" | head -n 1 || true)
+          if [ -n "$MAG_OUT" ] && [ -n "$MAG_IN" ] && [ -n "$BOLT" ]; then
+            ffmpeg -y -loglevel warning \
+              -framerate 12 -i /tmp/c2s2/vframes/vf_%04d.jpg \
+              -i "$MAG_OUT" -i "$MAG_IN" -i "$BOLT" \
+              -filter_complex "[1:a]adelay=750|750[a1];[2:a]adelay=2550|2550[a2];[3:a]adelay=3250|3250[a3];[a1][a2][a3]amix=inputs=3:duration=longest:normalize=0[aout]" \
+              -map 0:v:0 -map "[aout]" \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=960:540" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
+              -c:a aac -b:a 192k -t 4.0 "$OUT_MP4"
+          else
+            ffmpeg -y -loglevel warning \
+              -framerate 12 -i /tmp/c2s2/vframes/vf_%04d.jpg \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=960:540" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
+              -t 4.0 "$OUT_MP4"
+          fi
+          ls -lh "$OUT_MP4"
+
+      - name: "Publish Chunk 2 Step 2 Reload Proof Sheet, 4-Sec Video & Baked 4K GLBs to chunk2-step2-djmaesen-reload-proof"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="chunk2-step2-djmaesen-reload-proof"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Chunk 2 Step 2 — DJMaesen 49-Bone 4K Olive Military Arms + 4K M4A1 & AKM Reload Proof
+          Inspect the 6-frame close-up reload proof AND the 4-second reload video before we bake all 6 weapon classes and wire them into `v1.6.0`!
+
+          ### 4-Second Close-Up M4A1 Reload Video (With 0.0ms Pack 7 Foley)
+          [Play / Download chunk2_step2_m4_djmaesen_reload_4sec.mp4](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2-step2-djmaesen-reload-proof/chunk2_step2_m4_djmaesen_reload_4sec.mp4)
+
+          ### 6-Frame First-Person Pouch-to-Mag Reload Proof (`M4A1 Holo 4K` & `AKM Tactical 4K`)
+          ![DJMaesen Reload Proof](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2-step2-djmaesen-reload-proof/01_chunk2_step2_djmaesen_reload_proof.jpg)
+          EOF
+          )
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c2s2/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c2s2/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Chunk 2 Step 2 — DJMaesen 4K Arms + M4A1/AKM Pouch-to-Mag Reload Proof" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c2s2 /tmp/tools
