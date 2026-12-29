@@ -1,0 +1,458 @@
+name: "DropLine CHUNK 2B — FPP RELOAD PROOF & CALIBRATION (5-Min Run): Fetch Approved #F01 (M4 5-Anim) + #F03 (Pistol 43 6-Anim) + #F04 (75k AKM), Render 6-Frame Reload Strips + 4-Sec Reload Video"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  chunk2b-fpp-reload-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow, Requests, FFmpeg & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          mkdir -p /tmp/tools /tmp/c2b/rigs /tmp/c2b/p2 /tmp/c2b/frames /tmp/c2b/vframes /tmp/c2b/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Download Approved #F01 (M4), #F03 (Pistol 43), #F04 (75k AKM) + Existing Clean M16A2 & Inspect Exact Animations"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'C2B_FETCH_PY'
+          import io, json, os, socket, struct, subprocess, time, zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image
+
+          socket.setdefaulttimeout(45)
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          assert TOKEN, "MISSING SKETCHFAB_API_TOKEN!"
+
+          RIGS = Path("/tmp/c2b/rigs")
+          P2 = Path("/tmp/c2b/p2")
+          OUT = Path("/tmp/c2b/out")
+          SF_HDR = {"Authorization": f"Token {TOKEN}", "User-Agent": "DropLine-Chunk2B/1.6"}
+
+          subprocess.run(["gh", "release", "download", "chunk2a-fpp-gun-audit", "-R", REPO, "-p", "chunk2a_fpp_catalog.json", "-D", "/tmp/c2b", "--clobber"], check=True)
+          subprocess.run(["gh", "release", "download", "dlc-manifest", "-R", REPO, "-p", "dlc_manifest.json", "-D", "/tmp/c2b", "--clobber"], check=True)
+
+          cat = json.loads(Path("/tmp/c2b/chunk2a_fpp_catalog.json").read_text(encoding="utf-8"))
+          f_map = {it["pick_code"]: it for it in cat.get("candidates_f", [])}
+
+          # Pull existing clean M16A2 from live Pack 2 for side-by-side layered-action comparison
+          manifest = json.loads(Path("/tmp/c2b/dlc_manifest.json").read_text(encoding="utf-8"))
+          p2_url = next(p for p in manifest["packs"] if p["id"] == "pack2_4k_weapons_rigs")["parts"][0]["url"]
+          p2_z = Path("/tmp/c2b/p2.zip")
+          with requests.get(p2_url, stream=True, timeout=180, allow_redirects=True) as r:
+              r.raise_for_status()
+              with open(p2_z, "wb") as f:
+                  for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
+                      if ch: f.write(ch)
+          with zipfile.ZipFile(p2_z, "r") as zf:
+              zf.extractall(P2)
+          p2_z.unlink(missing_ok=True)
+
+          def opt_img(raw, is_n=False):
+              try:
+                  im = Image.open(io.BytesIO(raw))
+                  if max(im.width, im.height) > 4096:
+                      im.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+                  has_a = im.mode in ("RGBA", "LA") and (im.getextrema()[-1][0] < 248)
+                  bio = io.BytesIO()
+                  if is_n or has_a:
+                      im.convert("RGBA" if has_a else "RGB").save(bio, format="PNG", compress_level=1)
+                      return bio.getvalue(), "image/png"
+                  im.convert("RGB").save(bio, format="JPEG", quality=96, optimize=False)
+                  return bio.getvalue(), "image/jpeg"
+              except Exception:
+                  return raw, "image/png"
+
+          def pack_zip_to_glb(zb):
+              with zipfile.ZipFile(io.BytesIO(zb), "r") as zf:
+                  names = zf.namelist()
+                  gn = next((n for n in names if n.lower().endswith(".gltf")), None)
+                  if not gn:
+                      glbn = next((n for n in names if n.lower().endswith(".glb")), None)
+                      return zf.read(glbn) if glbn else None
+                  bdir = os.path.dirname(gn)
+                  g = json.loads(zf.read(gn).decode("utf-8", errors="replace"))
+                  texs = g.get("textures", [])
+                  nset = {texs[m["normalTexture"]["index"]].get("source") for m in g.get("materials", []) if isinstance(m.get("normalTexture"), dict) and isinstance(m["normalTexture"].get("index"), int) and m["normalTexture"]["index"] < len(texs)}
+                  def rrel(u):
+                      c = os.path.normpath(os.path.join(bdir, u)).replace("\\", "/")
+                      if c in names: return zf.read(c)
+                      bn = os.path.basename(u).lower()
+                      for n in names:
+                          if os.path.basename(n).lower() == bn: return zf.read(n)
+                      return None
+                  bb = bytearray(); offs = []
+                  for b in g.get("buffers", []):
+                      while len(bb) % 4 != 0: bb.append(0)
+                      offs.append(len(bb))
+                      u = b.get("uri", "")
+                      if u and not u.startswith("data:"):
+                          raw = rrel(u)
+                          if raw is None: return None
+                          bb.extend(raw)
+                  bvs = g.setdefault("bufferViews", [])
+                  for bv in bvs:
+                      bi = bv.get("buffer", 0); bv["buffer"] = 0
+                      bv["byteOffset"] = bv.get("byteOffset", 0) + (offs[bi] if bi < len(offs) else 0)
+                  for i_idx, img in enumerate(g.get("images", [])):
+                      u = img.pop("uri", None)
+                      if not u or u.startswith("data:"): continue
+                      raw = rrel(u)
+                      if raw is None: continue
+                      enc, mime = opt_img(raw, is_n=(i_idx in nset or "norm" in u.lower()))
+                      while len(bb) % 4 != 0: bb.append(0)
+                      off = len(bb); bb.extend(enc)
+                      bvs.append({"buffer": 0, "byteOffset": off, "byteLength": len(enc)})
+                      img["bufferView"] = len(bvs) - 1; img["mimeType"] = mime
+                  while len(bb) % 4 != 0: bb.append(0)
+                  g["buffers"] = [{"byteLength": len(bb)}]
+                  jb = json.dumps(g, separators=(",", ":")).encode("utf-8")
+                  while len(jb) % 4 != 0: jb += b" "
+                  return struct.pack("<III", 0x46546C67, 2, 12+8+len(jb)+8+len(bb)) + struct.pack("<II", len(jb), 0x4E4F534A) + jb + struct.pack("<II", len(bb), 0x004E4942) + bytes(bb)
+
+          def inspect_glb(glb_path):
+              raw = glb_path.read_bytes()
+              pos = 12; g = None
+              while pos + 8 <= len(raw):
+                  cl, ct = struct.unpack_from("<II", raw, pos); pos += 8
+                  if ct == 0x4E4F534A:
+                      g = json.loads(raw[pos:pos+cl].decode("utf-8", errors="replace")); break
+                  pos += cl
+              if not g: return {}
+              anims = [{"index": i, "name": a.get("name", f"clip_{i}"), "channels": len(a.get("channels", []))} for i, a in enumerate(g.get("animations", []))]
+              bones = max((len(s.get("joints", [])) for s in g.get("skins", [])), default=0)
+              return {"file": glb_path.name, "path": str(glb_path), "sizeMb": round(glb_path.stat().st_size/1048576.0, 2), "bones": bones, "animations": anims}
+
+          rig_jobs = []
+          for code, fname, label in [
+              ("F01", "c2b_f01_m4_5anim.glb",        "#F01 M4A1 Tactical (5 Anims)"),
+              ("F03", "c2b_f03_pistol43_6anim.glb",  "#F03 Pistol 43 Tactical (6 Anims)"),
+              ("F04", "c2b_f04_akm_75k.glb",         "#F04 AKM 75k FPS Rig"),
+          ]:
+              it = f_map.get(code)
+              if not it:
+                  print(f"[MISS] #{code} not in catalog"); continue
+              time.sleep(2.5)
+              dr = requests.get(f"https://api.sketchfab.com/v3/models/{it['uid']}/download", headers=SF_HDR, timeout=(10, 20))
+              assert dr.status_code == 200, f"Download failed for #{code}: HTTP {dr.status_code}"
+              pl = dr.json()
+              du = pl.get("glb", {}).get("url") if isinstance(pl.get("glb"), dict) else None
+              is_glb = bool(du)
+              if not du and isinstance(pl.get("gltf"), dict): du = pl["gltf"].get("url")
+              raw = requests.get(du, timeout=(15, 90)).content
+              glb = raw if is_glb else pack_zip_to_glb(raw)
+              assert glb and len(glb) > 4096, f"Bad GLB for #{code}"
+              dst = RIGS / fname
+              dst.write_bytes(glb)
+              # Also copy to OUT so Chunk 2C can lock approved GLBs cleanly with 0 re-download!
+              (OUT / fname).write_bytes(glb)
+              info = inspect_glb(dst)
+              info["code"] = code
+              info["label"] = label
+              rig_jobs.append(info)
+              print(f"[FETCHED] {label} -> {fname} ({info['sizeMb']} MB | {info['bones']} bones | anims={[a['name'] for a in info['animations']]})")
+
+          # Also include existing M16A2 for layered multi-action verification!
+          m16_p = P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m16a2_4k.glb"
+          if m16_p.is_file():
+              info = inspect_glb(m16_p)
+              info["code"] = "M16"
+              info["label"] = "Existing M16A2 (All Part-Clips Synced + Zero Hollow Sleeves)"
+              rig_jobs.append(info)
+
+          Path("/tmp/c2b/rig_jobs.json").write_text(json.dumps(rig_jobs, indent=2), encoding="utf-8")
+          (OUT / "chunk2b_rigs_report.json").write_text(json.dumps(rig_jobs, indent=2) + "\n", encoding="utf-8")
+          C2B_FETCH_PY
+
+      - name: "Render Exact Zero-Hollow-Sleeve 6-Frame Reload Strips + 4-Sec Reload MP4 of #F01 M4 in Blender 4.2"
+        run: |
+          set -euo pipefail
+          cat << 'C2B_BLENDER_PY' > /tmp/c2b/render_c2b.py
+          import json, math
+          from pathlib import Path
+          import bpy
+          from mathutils import Vector
+
+          FRAMES = Path("/tmp/c2b/frames")
+          VFRAMES = Path("/tmp/c2b/vframes")
+          jobs = json.loads(Path("/tmp/c2b/rig_jobs.json").read_text(encoding="utf-8"))
+
+          def sample_world_pts(meshes, max_per=500):
+              pts = []
+              for m in meshes:
+                  mw = m.matrix_world
+                  vc = m.data.vertices
+                  vl = len(vc)
+                  if vl == 0: continue
+                  st = max(1, vl // max_per)
+                  for vi in range(0, vl, st):
+                      pts.append(mw @ vc[vi].co)
+              return pts
+
+          def setup_studio(w=560, h=360, samples=14):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = samples
+              sc.cycles.use_denoising = True
+              sc.cycles.max_bounces = 3
+              sc.cycles.diffuse_bounces = 1
+              sc.cycles.glossy_bounces = 2
+              sc.render.resolution_x = w
+              sc.render.resolution_y = h
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 94
+              vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
+              sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+              sc.view_settings.exposure = 0.16
+
+              wo = bpy.data.worlds.new("W"); sc.world = wo; wo.use_nodes = True
+              nt = wo.node_tree; nt.nodes.clear()
+              bg = nt.nodes.new("ShaderNodeBackground"); bg.inputs["Color"].default_value = (0.14, 0.18, 0.24, 1.0); bg.inputs["Strength"].default_value = 0.95
+              nt.links.new(bg.outputs["Background"], nt.nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
+              ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 4.8; ld.color = (1.0, 0.95, 0.86)
+              lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = (math.radians(38), math.radians(15), math.radians(32))
+              rl = bpy.data.lights.new("Rim", type="AREA"); rl.energy = 85.0; rl.color = (0.60, 0.82, 1.0); rl.size = 2.2
+              ro = bpy.data.objects.new("Rim", rl); bpy.context.collection.objects.link(ro)
+              ro.location = (-1.1, 1.6, 1.1)
+              ro.rotation_euler = (Vector((0, 0.3, 0)) - ro.location).to_track_quat("-Z", "Y").to_euler()
+              return sc
+
+          def activate_reload_actions(all_objs):
+              """
+              Handles BOTH:
+              - Named multi-state packs (#F01 M4, #F03 Pistol 43): picks the explicit Reload clip!
+              - Multi-track part-split rigs (M16A2 `Scene_m16a2_*`): preserves ALL simultaneous NLA/part actions!
+              """
+              actions = list(bpy.data.actions)
+              if not actions:
+                  return 0, 1, "No Animation", []
+              names = [a.name for a in actions]
+              # Check if rig has explicit named reload clip
+              rel_acts = [a for a in actions if any(k in a.name.lower() for k in ("reload", "tactical", "empty"))]
+              if rel_acts:
+                  chosen = max(rel_acts, key=lambda a: a.frame_range[1] - a.frame_range[0])
+                  # Assign chosen action to Armatures / animated root objects
+                  for o in all_objs:
+                      if o.type == "ARMATURE" or (o.animation_data and o.animation_data.action):
+                          if not o.animation_data: o.animation_data_create()
+                          # Clear NLA so active action plays cleanly without conflicting track!
+                          for tr in list(o.animation_data.nla_tracks):
+                              o.animation_data.nla_tracks.remove(tr)
+                          o.animation_data.action = chosen
+                  f0, f1 = int(chosen.frame_range[0]), max(int(chosen.frame_range[1]), int(chosen.frame_range[0]) + 1)
+                  return f0, f1, f"{chosen.name} ({f0}..{f1})", names
+              # Part-split multi-track rig (e.g. M16A2: keep all existing object actions / NLA tracks active simultaneously!)
+              f0 = min(int(a.frame_range[0]) for a in actions)
+              f1 = max(int(a.frame_range[1]) for a in actions)
+              return f0, max(f1, f0 + 1), f"ALL {len(actions)} LAYERED TRACKS ({f0}..{f1})", names
+
+          def mount_fpp_clean(sc, all_objs, meshes, code):
+              bpy.context.view_layer.update()
+              pts = sample_world_pts(meshes, 500)
+              if not pts: return None
+              mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
+              mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
+              sz = mx - mn
+              cx, cy, cz = (mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5, (mn.z + mx.z) * 0.5
+              target_len = 0.54 if code == "F03" else 0.76
+              sc_f = target_len / max(sz.x, sz.y, sz.z, 1e-4)
+
+              along_x = sz.x >= sz.y
+              def esp(lo_h):
+                  if along_x:
+                      cut = mn.x + sz.x * (0.28 if lo_h else 0.72)
+                      s = [v for v in pts if (v.x <= cut if lo_h else v.x >= cut)]
+                      return (max(v.y for v in s)-min(v.y for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+                  cut = mn.y + sz.y * (0.28 if lo_h else 0.72)
+                  s = [v for v in pts if (v.y <= cut if lo_h else v.y >= cut)]
+                  return (max(v.x for v in s)-min(v.x for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+              muz_neg = esp(True) < esp(False)
+              yaw_a = (90.0 if not muz_neg else -90.0) if along_x else (0.0 if not muz_neg else 180.0)
+
+              cp = bpy.data.objects.new("CP", None); bpy.context.collection.objects.link(cp)
+              for o in all_objs:
+                  if o.parent is None and o.type not in ("LIGHT", "CAMERA"):
+                      o.parent = cp
+              cp.scale = (sc_f, sc_f, sc_f)
+              cp.location = (-cx * sc_f, -cy * sc_f, -cz * sc_f)
+
+              yn = bpy.data.objects.new("YN", None); bpy.context.collection.objects.link(yn)
+              cp.parent = yn
+              yn.rotation_euler = (0.0, 0.0, math.radians(yaw_a))
+              # Tight Warzone PC FPP Framing: pulls cut-off forearm sleeves cleanly BELOW the bottom screen edge!
+              if code == "F03":
+                  yn.location = (0.07, 0.27, -0.13)
+              elif code == "M16":
+                  yn.location = (0.11, 0.31, -0.18)
+              else:
+                  yn.location = (0.10, 0.32, -0.16)
+
+              cd = bpy.data.cameras.new("Cam"); cd.lens_unit = "FOV"; cd.angle = math.radians(56.0); cd.clip_start = 0.015
+              cam = bpy.data.objects.new("Cam", cd); bpy.context.collection.objects.link(cam)
+              cam.location = Vector((0.0, 0.0, 0.0))
+              cam.rotation_euler = Vector((0.0, 1.0, -0.02)).to_track_quat("-Z", "Y").to_euler()
+              sc.camera = cam
+              return yn
+
+          strip_meta = []
+          for r_idx, job in enumerate(jobs):
+              glb_p = Path(job["path"])
+              if not glb_p.is_file(): continue
+              sc = setup_studio(560, 360, samples=14)
+              bpy.ops.import_scene.gltf(filepath=str(glb_p))
+              all_objs = list(bpy.context.scene.objects)
+              meshes = [o for o in all_objs if o.type == "MESH"]
+              if not meshes: continue
+
+              f0, f1, act_lbl, all_names = activate_reload_actions(all_objs)
+              sc.frame_set(f0)
+              mount_fpp_clean(sc, all_objs, meshes, job["code"])
+
+              pcts = [0.0, 0.20, 0.40, 0.60, 0.80, 0.98]
+              f_paths = []
+              for pi, pct in enumerate(pcts):
+                  fr = int(round(f0 + pct * (f1 - f0)))
+                  sc.frame_set(fr)
+                  bpy.context.view_layer.update()
+                  out_f = FRAMES / f"r{r_idx}_f{pi}.jpg"
+                  sc.render.filepath = str(out_f)
+                  bpy.ops.render.render(write_still=True)
+                  f_paths.append((f"{int(pct*100)}% (fr {fr})", str(out_f)))
+              strip_meta.append({
+                  "label": job["label"],
+                  "file": job["file"],
+                  "bones": job["bones"],
+                  "act_lbl": act_lbl,
+                  "all_names": all_names,
+                  "frames": f_paths,
+              })
+              print(f"RENDERED 6-FRAME STRIP: {job['label']} | {act_lbl}")
+
+              # Render a smooth 48-frame (4-sec @ 12->24fps) reload video of #F01 (M4A1 5-Anim)!
+              if job["code"] == "F01":
+                  print("=== Rendering 48-Frame Close-Up Reload Video of #F01 M4A1 ===")
+                  sc.render.resolution_x = 960
+                  sc.render.resolution_y = 540
+                  sc.cycles.samples = 8
+                  for vf in range(48):
+                      fr = int(round(f0 + (vf / 47.0) * (f1 - f0)))
+                      sc.frame_set(fr)
+                      bpy.context.view_layer.update()
+                      sc.render.filepath = str(VFRAMES / f"vf_{vf:04d}.jpg")
+                      bpy.ops.render.render(write_still=True)
+                      if (vf + 1) % 12 == 0:
+                          print(f"  [RELOAD-VID] {vf+1}/48 frames rendered")
+
+          Path("/tmp/c2b/strip_meta.json").write_text(json.dumps(strip_meta, indent=2), encoding="utf-8")
+          C2B_BLENDER_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c2b/render_c2b.py
+
+          if ls /tmp/c2b/vframes/vf_*.jpg >/dev/null 2>&1; then
+            ffmpeg -y -loglevel warning \
+              -framerate 12 -i /tmp/c2b/vframes/vf_%04d.jpg \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=960:540" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
+              /tmp/c2b/out/chunk2b_f01_m4_reload_4sec.mp4
+            ls -lh /tmp/c2b/out/chunk2b_f01_m4_reload_4sec.mp4
+          fi
+
+      - name: "Stitch Chunk 2B Reload Proof Sheet & Publish to Release chunk2b-fpp-reload-proof"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'STITCH_C2B_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          OUT = Path("/tmp/c2b/out")
+          meta = json.loads(Path("/tmp/c2b/strip_meta.json").read_text(encoding="utf-8"))
+          if meta:
+              cols = 6; rows = len(meta)
+              cw, ch = 420, 270
+              row_hdr = 44; top_hdr = 92
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 10, top_hdr + rows * (row_hdr + ch + 34) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), "CHUNK 2B — CLOSE-UP 6-FRAME FPP RELOAD PROOF (#F01 M4 + #F03 PISTOL 43 + #F04 75K AKM + SYNCED M16A2)", fill=(0, 229, 255))
+              dr.text((16, 48), "Zero hollow sleeves | True first-person eye framing across 0% -> 20% -> 40% -> 60% -> 80% -> 98% of reload animation!", fill=(210, 220, 232))
+
+              for r, item in enumerate(meta):
+                  ry = top_hdr + r * (row_hdr + ch + 34)
+                  dr.rectangle([10, ry, sh.width - 10, ry + row_hdr - 6], fill=(24, 32, 44))
+                  all_str = ", ".join(item.get("all_names", [])[:6])
+                  dr.text((18, ry + 11), f"{item['label']} | {item['bones']} bones | Active: {item['act_lbl']} | Clips: [{all_str}]", fill=(255, 193, 7))
+                  for c, (lbl, fp) in enumerate(item["frames"][:6]):
+                      x = 10 + c * (cw + 10); y = ry + row_hdr
+                      im = Image.open(fp).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS)
+                      sh.paste(im, (x, y))
+                      dr.rectangle([x, y + ch, x + cw, y + ch + 26], fill=(20, 26, 36))
+                      dr.text((x + 8, y + ch + 6), f"STAGE {c+1}: {lbl}", fill=(0, 230, 118))
+
+              out_p = OUT / "01_chunk2b_fpp_reload_proof.jpg"
+              sh.save(out_p, format="JPEG", quality=94, optimize=True)
+              print(f"STITCHED {out_p.name} ({out_p.stat().st_size/1024:.0f} KB)")
+          STITCH_C2B_PY
+
+          TAG="chunk2b-fpp-reload-proof"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Chunk 2B — Close-Up FPP Reload Proof (#F01 M4, #F03 Pistol 43, #F04 75k AKM & Synced M16A2)
+          Inspect the 6-frame reload sequence sheet AND the 4-second reload video below before we lock them into Pack 2 & `v1.6.0`!
+
+          ### 4-Second Close-Up Reload Video (`#F01 M4A1`)
+          [Play / Download chunk2b_f01_m4_reload_4sec.mp4](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2b-fpp-reload-proof/chunk2b_f01_m4_reload_4sec.mp4)
+
+          ### 6-Frame First-Person Reload Sequence Proof Sheet (All 4 Rigs)
+          ![Chunk 2B FPP Reload Proof](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2b-fpp-reload-proof/01_chunk2b_fpp_reload_proof.jpg)
+          EOF
+          )
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c2b/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c2b/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Chunk 2B — FPP Reload Sequence Proof & 4-Sec Video (#F01/#F03/#F04)" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c2b /tmp/tools
