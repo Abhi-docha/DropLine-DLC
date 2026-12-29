@@ -1,0 +1,450 @@
+name: "DropLine CHUNK 2A — FPP RELOAD STRIP INSPECTOR & ANIMATED FPS RELOAD SCOUT (5-Min Run): Inspect Real Reload Keyframes of Existing Clean FPP Rigs + Scout 20 Top Animated FPS Reload Rigs (#F01-#F20)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  chunk2a-fpp-audit-and-scout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow, Requests & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          mkdir -p /tmp/tools /tmp/c2a/p2 /tmp/c2a/frames /tmp/c2a/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Extract Clean Pack 2 Animated FPP Rigs & Scout 20 High-Detail Animated FPS Reload Candidates (#F01-#F20)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'C2A_PREP_PY'
+          import io, json, os, struct, subprocess, time, zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          P2 = Path("/tmp/c2a/p2")
+          OUT = Path("/tmp/c2a/out")
+
+          # 1. Pull live Pack 2 from Chunk 1 Clean Base manifest
+          subprocess.run(["gh", "release", "download", "dlc-manifest", "-R", REPO, "-p", "dlc_manifest.json", "-D", "/tmp/c2a", "--clobber"], check=True)
+          manifest = json.loads(Path("/tmp/c2a/dlc_manifest.json").read_text(encoding="utf-8"))
+          p2_pack = next(p for p in manifest["packs"] if p["id"] == "pack2_4k_weapons_rigs")
+          p2_url = p2_pack["parts"][0]["url"]
+          p2_zip = Path("/tmp/c2a/p2.zip")
+          with requests.get(p2_url, stream=True, timeout=180, allow_redirects=True) as r:
+              r.raise_for_status()
+              with open(p2_zip, "wb") as f:
+                  for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
+                      if ch: f.write(ch)
+          with zipfile.ZipFile(p2_zip, "r") as zf:
+              zf.extractall(P2)
+          p2_zip.unlink(missing_ok=True)
+
+          # Parse glTF JSON headers of existing animated rigs to log exact animations, joints & moving mag/bolt nodes!
+          def inspect_glb_anims(glb_path):
+              if not glb_path.is_file(): return None
+              raw = glb_path.read_bytes()
+              if len(raw) < 20: return None
+              mg, ver, _ = struct.unpack_from("<III", raw, 0)
+              if mg != 0x46546C67 or ver != 2: return None
+              pos = 12; g = None
+              while pos + 8 <= len(raw):
+                  cl, ct = struct.unpack_from("<II", raw, pos); pos += 8
+                  if ct == 0x4E4F534A:
+                      g = json.loads(raw[pos:pos+cl].decode("utf-8", errors="replace"))
+                      break
+                  pos += cl
+              if not g: return None
+              anims = []
+              for ai, a in enumerate(g.get("animations", [])):
+                  anims.append({"index": ai, "name": a.get("name", f"clip_{ai}"), "channels": len(a.get("channels", []))})
+              nodes = [n.get("name", "") for n in g.get("nodes", [])]
+              mag_nodes = [n for n in nodes if any(k in n.lower() for k in ("mag", "clip", "bolt", "slide", "shell", "bullet", "charge", "hand", "arm", "finger"))]
+              skins = g.get("skins", [])
+              bones = max((len(s.get("joints", [])) for s in skins), default=0)
+              return {
+                  "file": glb_path.name,
+                  "path": str(glb_path),
+                  "sizeMb": round(glb_path.stat().st_size / 1048576.0, 2),
+                  "bones": bones,
+                  "animations": anims,
+                  "keyNodes": mag_nodes[:16],
+              }
+
+          existing_rigs = []
+          for rel in [
+              "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m16a2_4k.glb",
+              "aaa/05_FPS_Hands_Rigs/fp_warzone_ak47.glb",
+          ]:
+              info = inspect_glb_anims(P2 / rel)
+              if info:
+                  existing_rigs.append(info)
+                  print(f"[EXISTING-RIG] {info['file']} | {info['bones']} bones | {len(info['animations'])} anims: {[a['name'] for a in info['animations']]}")
+          (Path("/tmp/c2a/existing_rigs.json")).write_text(json.dumps(existing_rigs, indent=2), encoding="utf-8")
+
+          # 2. Dedicated Sketchfab Animated FPS Reload Scout (#F01-#F20)
+          print("\n=== Scouting 20 High-Detail Animated FPS Reload Rigs (#F01-#F20) ===")
+          sf = requests.Session()
+          hdr = {"User-Agent": f"DropLine-Chunk2A/1.6 (https://github.com/{REPO})"}
+          if TOKEN:
+              hdr["Authorization"] = f"Token {TOKEN}"
+          sf.headers.update(hdr)
+
+          BAD_WORDS = (
+              "low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon", "anime",
+              "chibi", "stylized", "toy", "lego", "sci-fi", "scifi", "halo", "star wars",
+              "cyberpunk", "nerf", "fortnite", "deadpool", "water gun", "tank", "plane",
+              "ship", "helicopter", "turret", "cannon", "sword", "axe", "bow", "magic",
+              "staff", "wand", "skybox", "hdri", "everlasting"
+          )
+          # Exclude previously rejected/broken UIDs
+          BLOCKED_UIDS = {
+              "ecc68674c71cc49", "c26d75aa72f4b", "404b16a45a2241",
+              "2a8b6220c48b48", "c15ae8393d824f"
+          }
+
+          QUERIES = [
+              "fps m4a1 reload animation",
+              "fps hk416 reload hands",
+              "fps rifle tactical reload hands",
+              "fps ak74 reload animation hands",
+              "fps mp5 reload animation",
+              "fps smg reload hands",
+              "fps sniper reload bolt hands",
+              "fps shotgun shell reload hands",
+              "fps glock reload hands",
+              "fps pistol tactical reload",
+              "first person reload animation rifle",
+              "first person weapon arms reload",
+          ]
+
+          seen = set()
+          found = []
+          for q in QUERIES:
+              if len(found) >= 20: break
+              params = {
+                  "type": "models",
+                  "q": q,
+                  "downloadable": "true",
+                  "animated": "true",
+                  "categories": "weapons-military",
+                  "sort_by": "-likeCount",
+                  "count": 24,
+              }
+              try:
+                  r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                  if r.status_code == 429:
+                      time.sleep(8)
+                      r = sf.get("https://api.sketchfab.com/v3/search", params=params, timeout=25)
+                  if r.status_code != 200: continue
+                  for it in r.json().get("results", []):
+                      if len(found) >= 20: break
+                      uid = it.get("uid", "")
+                      if not uid or uid in seen or any(uid.startswith(b) for b in BLOCKED_UIDS): continue
+                      name = (it.get("name") or "").strip()
+                      tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                      blob = (name + " " + tags).lower()
+                      if any(b in blob for b in BAD_WORDS): continue
+                      fc = it.get("faceCount") or 0
+                      if fc < 5000 or fc > 120000: continue
+                      ac = it.get("animationCount") or 0
+                      if ac < 1: continue
+                      imgs = it.get("thumbnails", {}).get("images", [])
+                      if not imgs: continue
+                      thumb = sorted(imgs, key=lambda x: abs((x.get("width") or 0) - 720))[0].get("url")
+                      if not thumb: continue
+                      seen.add(uid)
+                      found.append({
+                          "source": "sketchfab",
+                          "uid": uid,
+                          "name": name[:36],
+                          "faces": fc,
+                          "animationCount": ac,
+                          "thumb_url": thumb,
+                          "viewer_url": it.get("viewerUrl", f"https://sketchfab.com/3d-models/{uid}"),
+                      })
+              except Exception as ex:
+                  print(f"  [WARN] q='{q}': {ex}")
+              time.sleep(0.35)
+
+          # Render numbered #F01-#F20 Animated FPS Reload Scout Sheet
+          cols = 4
+          rows = max(1, (len(found) + cols - 1) // cols)
+          cw, ch, hh = 480, 320, 96
+          sheet = Image.new("RGB", (cols * cw + (cols + 1) * 14, hh + rows * (ch + 52) + 18), (12, 16, 22))
+          dr = ImageDraw.Draw(sheet)
+          dr.text((18, 16), "CHUNK 2A — ANIMATED FPS WEAPON & RELOAD RIGS SCOUT (#F01–#F20)", fill=(0, 229, 255))
+          dr.text((18, 48), "Strict animated=true + weapons-military | Every tile shows real animation count + tris | Reply with #F numbers!", fill=(210, 220, 232))
+
+          cat_out = []
+          for i, it in enumerate(found):
+              code = f"F{i + 1:02d}"
+              c = i % cols; r = i // cols
+              x = 14 + c * (cw + 14); y = hh + r * (ch + 52)
+              try:
+                  im = Image.open(io.BytesIO(requests.get(it["thumb_url"], timeout=25).content)).convert("RGB")
+                  im.thumbnail((cw, ch), Image.Resampling.LANCZOS)
+                  cv = Image.new("RGB", (cw, ch), (20, 24, 30))
+                  cv.paste(im, ((cw - im.width) // 2, (ch - im.height) // 2))
+              except Exception:
+                  cv = Image.new("RGB", (cw, ch), (45, 22, 22))
+              sheet.paste(cv, (x, y))
+              dr.rectangle([x + 6, y + 6, x + 84, y + 38], fill=(0, 230, 118))
+              dr.text((x + 16, y + 16), f"#{code}", fill=(8, 12, 16))
+              dr.rectangle([x + cw - 118, y + 6, x + cw - 6, y + 32], fill=(10, 14, 20))
+              dr.text((x + cw - 110, y + 13), f"{it['animationCount']} ANIM(S)", fill=(255, 193, 7))
+              dr.rectangle([x, y + ch, x + cw, y + ch + 44], fill=(22, 27, 36))
+              dr.text((x + 8, y + ch + 6), it["name"], fill=(245, 248, 252))
+              dr.text((x + 8, y + ch + 25), f"ID: {it['uid'][:14]}  |  {it['faces']:,} tris", fill=(165, 180, 198))
+              e = dict(it); e["pick_code"] = code; cat_out.append(e)
+
+          out_jpg = OUT / "02_scout_animated_fpp_reloads.jpg"
+          sheet.save(out_jpg, format="JPEG", quality=93, optimize=True)
+          (OUT / "chunk2a_fpp_catalog.json").write_text(json.dumps({
+              "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "existing_rigs": existing_rigs,
+              "candidates_f": cat_out
+          }, indent=2) + "\n", encoding="utf-8")
+          print(f"SAVED {out_jpg.name}: {len(cat_out)} animated FPS reload candidates ({out_jpg.stat().st_size/1024:.0f} KB)")
+          C2A_PREP_PY
+
+      - name: "Render 6-Frame First-Person Reload Sequence Strips of Existing Clean Rigs (M16A2 & AKM) in Blender 4.2"
+        run: |
+          set -euo pipefail
+          cat << 'STRIP_BL_PY' > /tmp/c2a/render_strips.py
+          import json
+          import math
+          from pathlib import Path
+          import bpy
+          from mathutils import Vector
+
+          FRAMES = Path("/tmp/c2a/frames")
+          rigs = json.loads(Path("/tmp/c2a/existing_rigs.json").read_text(encoding="utf-8"))
+
+          def sample_world_pts(meshes, max_per=500):
+              pts = []
+              for m in meshes:
+                  mw = m.matrix_world
+                  vc = m.data.vertices
+                  vl = len(vc)
+                  if vl == 0: continue
+                  st = max(1, vl // max_per)
+                  for vi in range(0, vl, st):
+                      pts.append(mw @ vc[vi].co)
+              return pts
+
+          strip_meta = []
+          for r_idx, rinfo in enumerate(rigs):
+              glb_path = Path(rinfo["path"])
+              if not glb_path.is_file(): continue
+
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = 14
+              sc.cycles.use_denoising = True
+              sc.cycles.max_bounces = 3
+              sc.render.resolution_x = 560
+              sc.render.resolution_y = 360
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 93
+              vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
+              sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+              sc.view_settings.exposure = 0.15
+
+              # Clean studio tactical range lighting
+              w = bpy.data.worlds.new("W"); sc.world = w; w.use_nodes = True
+              nt = w.node_tree; nt.nodes.clear()
+              bg = nt.nodes.new("ShaderNodeBackground"); bg.inputs["Color"].default_value = (0.16, 0.20, 0.26, 1.0); bg.inputs["Strength"].default_value = 0.9
+              nt.links.new(bg.outputs["Background"], nt.nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
+              ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 4.6; ld.color = (1.0, 0.95, 0.86)
+              lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = (math.radians(38), math.radians(15), math.radians(32))
+              rl = bpy.data.lights.new("Rim", type="AREA"); rl.energy = 80.0; rl.color = (0.65, 0.82, 1.0); rl.size = 2.0
+              ro = bpy.data.objects.new("Rim", rl); bpy.context.collection.objects.link(ro)
+              ro.location = (-1.2, 1.5, 1.2)
+              ro.rotation_euler = (Vector((0, 0, 0)) - ro.location).to_track_quat("-Z", "Y").to_euler()
+
+              bpy.ops.import_scene.gltf(filepath=str(glb_path))
+              all_objs = list(bpy.context.scene.objects)
+              meshes = [o for o in all_objs if o.type == "MESH"]
+              if not meshes: continue
+
+              # Pick the best reload action (prefer name containing reload/mag, else longest action!)
+              actions = list(bpy.data.actions)
+              chosen_act = None
+              if actions:
+                  rel_acts = [a for a in actions if any(k in a.name.lower() for k in ("reload", "mag", "tactical", "empty"))]
+                  chosen_act = max(rel_acts, key=lambda a: a.frame_range[1] - a.frame_range[0]) if rel_acts else max(actions, key=lambda a: a.frame_range[1] - a.frame_range[0])
+                  # Assign chosen action to every animated object/armature that has animation_data
+                  for o in all_objs:
+                      if o.type == "ARMATURE":
+                          if not o.animation_data: o.animation_data_create()
+                          o.animation_data.action = chosen_act
+                  f0, f1 = int(chosen_act.frame_range[0]), max(int(chosen_act.frame_range[1]), int(chosen_act.frame_range[0]) + 1)
+                  act_label = f"{chosen_act.name} (frames {f0}..{f1})"
+              else:
+                  f0, f1 = 0, 1
+                  act_label = "No Blender Action"
+
+              sc.frame_set(f0)
+              bpy.context.view_layer.update()
+              pts = sample_world_pts(meshes, 500)
+              if not pts: continue
+              mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
+              mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
+              sz = mx - mn
+              cx, cy, cz = (mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5, (mn.z + mx.z) * 0.5
+              sc_f = 0.72 / max(sz.x, sz.y, sz.z, 1e-4)
+
+              along_x = sz.x >= sz.y
+              def esp(lo_h):
+                  if along_x:
+                      cut = mn.x + sz.x * (0.28 if lo_h else 0.72)
+                      s = [v for v in pts if (v.x <= cut if lo_h else v.x >= cut)]
+                      return (max(v.y for v in s)-min(v.y for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+                  cut = mn.y + sz.y * (0.28 if lo_h else 0.72)
+                  s = [v for v in pts if (v.y <= cut if lo_h else v.y >= cut)]
+                  return (max(v.x for v in s)-min(v.x for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+              muz_neg = esp(True) < esp(False)
+              yaw_a = (90.0 if not muz_neg else -90.0) if along_x else (0.0 if not muz_neg else 180.0)
+
+              # Mount rig in true FPP eye space: barrel +Y, up +Z; camera at (0, 0, 0) looking +Y!
+              cp = bpy.data.objects.new("CP", None); bpy.context.collection.objects.link(cp)
+              for o in all_objs:
+                  if o.parent is None and o.type not in ("LIGHT", "CAMERA"):
+                      o.parent = cp
+              cp.scale = (sc_f, sc_f, sc_f)
+              cp.location = (-cx * sc_f, -cy * sc_f, -cz * sc_f)
+
+              yn = bpy.data.objects.new("YN", None); bpy.context.collection.objects.link(yn)
+              cp.parent = yn
+              yn.rotation_euler = (0.0, 0.0, math.radians(yaw_a))
+              yn.location = (0.14, 0.44, -0.16)
+
+              cd = bpy.data.cameras.new("Cam"); cd.lens_unit = "FOV"; cd.angle = math.radians(64.0); cd.clip_start = 0.02
+              cam = bpy.data.objects.new("Cam", cd); bpy.context.collection.objects.link(cam)
+              cam.location = Vector((0.0, 0.0, 0.0))
+              cam.rotation_euler = Vector((0.0, 1.0, -0.04)).to_track_quat("-Z", "Y").to_euler()
+              sc.camera = cam
+
+              # Render 6 frames across the reload animation: 0%, 20%, 40%, 60%, 80%, 100%!
+              pcts = [0.0, 0.20, 0.40, 0.60, 0.80, 0.98]
+              f_paths = []
+              for pi, pct in enumerate(pcts):
+                  fr = int(round(f0 + pct * (f1 - f0)))
+                  sc.frame_set(fr)
+                  bpy.context.view_layer.update()
+                  out_f = FRAMES / f"rig{r_idx}_f{pi}.jpg"
+                  sc.render.filepath = str(out_f)
+                  bpy.ops.render.render(write_still=True)
+                  f_paths.append((f"{int(pct*100)}% (fr {fr})", str(out_f)))
+              strip_meta.append({
+                  "file": rinfo["file"],
+                  "bones": rinfo["bones"],
+                  "act_label": act_label,
+                  "all_actions": [a.name for a in actions],
+                  "frames": f_paths,
+              })
+              print(f"RENDERED 6-FRAME RELOAD STRIP for {rinfo['file']} | {act_label}")
+
+          Path("/tmp/c2a/strip_meta.json").write_text(json.dumps(strip_meta, indent=2), encoding="utf-8")
+          STRIP_BL_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c2a/render_strips.py
+
+      - name: "Stitch 6-Frame Reload Strips & Publish Chunk 2A Visual Gate to Release chunk2a-fpp-gun-audit"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'STITCH_C2A_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          OUT = Path("/tmp/c2a/out")
+          meta = json.loads(Path("/tmp/c2a/strip_meta.json").read_text(encoding="utf-8"))
+          if meta:
+              cols = 6; rows = len(meta)
+              cw, ch = 420, 270
+              row_hdr = 42; top_hdr = 92
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 10, top_hdr + rows * (row_hdr + ch + 34) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), "CHUNK 2A — REAL 6-FRAME FPP RELOAD SEQUENCE INSPECTION (EXISTING CLEAN PACK 2 RIGS)", fill=(0, 229, 255))
+              dr.text((16, 48), "Rendered strictly from first-person eye camera across 0% -> 20% -> 40% -> 60% -> 80% -> 98% of each rig's reload animation!", fill=(210, 220, 232))
+
+              for r, item in enumerate(meta):
+                  ry = top_hdr + r * (row_hdr + ch + 34)
+                  dr.rectangle([10, ry, sh.width - 10, ry + row_hdr - 6], fill=(24, 32, 44))
+                  acts_str = ", ".join(item.get("all_actions", [])[:4])
+                  dr.text((18, ry + 10), f"RIG: {item['file']}  |  {item['bones']} bones  |  Clip: {item['act_label']}  |  All clips: [{acts_str}]", fill=(255, 193, 7))
+                  for c, (lbl, fp) in enumerate(item["frames"][:6]):
+                      x = 10 + c * (cw + 10); y = ry + row_hdr
+                      im = Image.open(fp).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS)
+                      sh.paste(im, (x, y))
+                      dr.rectangle([x, y + ch, x + cw, y + ch + 26], fill=(20, 26, 36))
+                      dr.text((x + 8, y + ch + 6), f"STAGE {c+1}: {lbl}", fill=(0, 230, 118))
+
+              out_p = OUT / "01_existing_fpp_reload_strips.jpg"
+              sh.save(out_p, format="JPEG", quality=94, optimize=True)
+              print(f"STITCHED {out_p.name} ({out_p.stat().st_size/1024:.0f} KB)")
+          STITCH_C2A_PY
+
+          TAG="chunk2a-fpp-gun-audit"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Chunk 2A — FPP Reload Sequence Audit + 20 Animated Reload Candidates (#F01–#F20)
+          Inspect both sheets below and reply with your approved **#F** numbers (plus attach the 2 sheets) so Chunk 2B locks exact zero-glitch FPP weapon positions & 1:1 multi-stage reloads!
+
+          ### 1. Existing Clean FPP Rigs — Real 6-Frame Reload Sequence Strip (`M16A2` & `AKM`)
+          ![Existing FPP Reload Strips](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2a-fpp-gun-audit/01_existing_fpp_reload_strips.jpg)
+
+          ### 2. Scout Sheet F — 20 Animated FPS Weapon & Reload Candidates (`#F01` – `#F20`)
+          ![Animated FPS Reload Scout](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2a-fpp-gun-audit/02_scout_animated_fpp_reloads.jpg)
+          EOF
+          )
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c2a/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c2a/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Chunk 2A — FPP Reload Strip Audit & 20 Animated Reload Candidates (#F01-#F20)" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c2a /tmp/tools
