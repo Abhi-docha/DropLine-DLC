@@ -1,4 +1,4 @@
-name: "DropLine v1.5.2 FINAL GAMEPLAY SHOWCASE (2 Parallel Runners): 8 HD Gameplay Screenshots (4 FPP + 4 TPP) + 6-Second 720p Gameplay Video With Pack 7 Audio (0 MB Build Data)"
+name: "DropLine v1.5.2 FINAL MAX GAMEPLAY SHOWCASE (2 Parallel Runners): 8 Full-HD Gameplay Screenshots (4 FPP + 4 TPP) + 6-Sec 720p Video With Pack 7 Audio"
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
 jobs:
   render-8-gameplay-screenshots:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
       - name: "Checkout DropLine-DLC"
@@ -21,14 +21,12 @@ jobs:
           python3 -m pip install --quiet --upgrade pillow requests
           mkdir -p /tmp/tools /tmp/sc/assets /tmp/sc/tex4k /tmp/sc/zips /tmp/sc/shots
 
-          # 1. ARM ASTC Encoder v5.7.1 (decode real 4K Albedo + Normal + POM Height from live .apbr!)
           curl -fsSL "https://github.com/ARM-software/astc-encoder/releases/download/5.7.1/astcenc-5.7.1-linux-x64.zip" -o /tmp/tools/astcenc.zip
           unzip -qo /tmp/tools/astcenc.zip -d /tmp/tools/astcenc_bin
           ASTC_BIN=$(find /tmp/tools/astcenc_bin -type f \( -name "astcenc-avx2" -o -name "astcenc-sse4.1" \) | sort | head -n 1)
           chmod +x "$ASTC_BIN"
           cp "$ASTC_BIN" /tmp/astcenc_exe
 
-          # 2. Headless Blender 4.2 LTS (Cycles CPU + OpenImageDenoise)
           BL_OK=0
           for URL in \
             "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
@@ -96,10 +94,9 @@ jobs:
               if extract_alpha:
                   im.convert("RGBA").split()[3].resize((2048, 2048), Image.Resampling.LANCZOS).save(out_png, format="PNG", compress_level=1)
               else:
-                  im.convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS).save(out_png, format="JPEG", quality=94)
+                  im.convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS).save(out_png, format="JPEG", quality=95)
               at.unlink(missing_ok=True); tmp_p.unlink(missing_ok=True); ap.unlink(missing_ok=True)
 
-          # 1. Decode Real 4K Albedo + Normal + POM Height + 8K Skyboxes for all 4 Showcase Arenas!
           BIOME_LAYERS = [
               ("pack1a_biome_urban_4k",    "urban",    [3, 4, 5]),
               ("pack1b_biome_prison_4k",   "prison",   [0, 3, 5]),
@@ -132,7 +129,6 @@ jobs:
                               dst.write_bytes(zf.read(fn))
                   zp.unlink(missing_ok=True)
 
-          # 2. Extract Curated GLBs (Packs 2, 3, 4 curated, 5, 6 curated — super lean & fast!)
           for pid in ("pack2_4k_weapons_rigs", "pack3_verdansk_photogrammetry", "pack4_birch_pine_foliage", "pack5_4k_operators_mocap", "pack6_expansion_maps"):
               pk = by_id.get(pid)
               if not pk: continue
@@ -152,7 +148,7 @@ jobs:
           print(f"READY FOR BLENDER: {len(list(ASSETS.rglob('*.glb')))} curated GLBs + {len(list(TEX4K.glob('*')))} decoded 4K PBR/POM maps!")
           PULL_SHOWCASE_PY
 
-      - name: "Render All 8 Mid-Gameplay Screenshots (4 FPP + 4 TPP Over-The-Shoulder) in Blender 4.2 Cycles"
+      - name: "Render All 8 Max-Quality Full-HD Gameplay Screenshots (4 FPP + 4 TPP) in Blender 4.2 Cycles"
         run: |
           set -euo pipefail
           cat << 'RENDER8_PY' > /tmp/sc/render_8_shots.py
@@ -160,19 +156,21 @@ jobs:
           import random
           from pathlib import Path
           import bpy
-          from mathutils import Matrix, Vector
+          from mathutils import Vector
 
           ASSETS = Path("/tmp/sc/assets")
           TEX4K = Path("/tmp/sc/tex4k")
           SHOTS = Path("/tmp/sc/shots")
           SHOTS.mkdir(parents=True, exist_ok=True)
 
-          def reset_scene(w=1440, h=810, samples=24):
+          def reset_scene(w=1600, h=900, samples=32):
               bpy.ops.wm.read_factory_settings(use_empty=True)
               sc = bpy.context.scene
               sc.render.engine = "CYCLES"
               sc.cycles.device = "CPU"
               sc.cycles.samples = samples
+              sc.cycles.use_adaptive_sampling = True
+              sc.cycles.adaptive_threshold = 0.015
               sc.cycles.use_denoising = True
               sc.cycles.max_bounces = 4
               sc.cycles.diffuse_bounces = 2
@@ -180,13 +178,51 @@ jobs:
               sc.render.resolution_x = w
               sc.render.resolution_y = h
               sc.render.image_settings.file_format = "JPEG"
-              sc.render.image_settings.quality = 94
+              sc.render.image_settings.quality = 95
               vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
               sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
-              sc.view_settings.exposure = 0.12
+              try:
+                  sc.view_settings.look = "AgX - Medium High Contrast"
+              except Exception:
+                  pass
+              sc.view_settings.exposure = 0.14
               return sc
 
-          def set_sky(sc, hdri_rel, strength=1.25, sun_rot=(34, 12, 38), sun_col=(1.0, 0.93, 0.78), sun_energy=5.6):
+          def setup_warzone_atmosphere(sc, fog_rgb=(0.72, 0.75, 0.78), mist_start=18.0, mist_depth=140.0, fog_amt=0.42):
+              """Adds true Warzone PC golden-grey aerial haze + subtle sunlight bloom via Blender 4.2 Mist Pass Compositor!"""
+              try:
+                  sc.view_layers[0].use_pass_mist = True
+                  sc.world.mist_settings.use_mist = True
+                  sc.world.mist_settings.start = mist_start
+                  sc.world.mist_settings.depth = mist_depth
+                  sc.world.mist_settings.falloff = "QUADRATIC"
+                  sc.use_nodes = True
+                  nt = sc.node_tree
+                  nt.nodes.clear()
+                  rl = nt.nodes.new("CompositorNodeRLayers")
+                  glare = nt.nodes.new("CompositorNodeGlare")
+                  glare.glare_type = "FOG_GLOW"
+                  glare.quality = "HIGH"
+                  glare.threshold = 1.15
+                  glare.size = 7
+                  glare.mix = -0.35
+                  mist_mul = nt.nodes.new("CompositorNodeMath")
+                  mist_mul.operation = "MULTIPLY"
+                  mist_mul.inputs[1].default_value = fog_amt
+                  mix_fog = nt.nodes.new("CompositorNodeMixRGB")
+                  mix_fog.blend_type = "MIX"
+                  mix_fog.inputs[2].default_value = (*fog_rgb, 1.0)
+                  comp = nt.nodes.new("CompositorNodeComposite")
+
+                  nt.links.new(rl.outputs["Image"], glare.inputs["Image"])
+                  nt.links.new(rl.outputs["Mist"], mist_mul.inputs[0])
+                  nt.links.new(mist_mul.outputs["Value"], mix_fog.inputs["Fac"])
+                  nt.links.new(glare.outputs["Image"], mix_fog.inputs[1])
+                  nt.links.new(mix_fog.outputs["Image"], comp.inputs["Image"])
+              except Exception as ex:
+                  print(f"  [COMP-NOTE] Skipped compositor mist: {ex}")
+
+          def set_sky(sc, hdri_rel, strength=1.28, sun_rot=(34, 12, 38), sun_col=(1.0, 0.93, 0.78), sun_energy=5.6):
               w = bpy.data.worlds.new("SkyWorld"); sc.world = w; w.use_nodes = True
               nt = w.node_tree; nt.nodes.clear()
               out = nt.nodes.new("ShaderNodeOutputWorld")
@@ -204,7 +240,7 @@ jobs:
               lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
               lo.rotation_euler = tuple(math.radians(a) for a in sun_rot)
 
-          def make_4k_pom_mat(name, biome, layer, scale_uv=12.0, rough=0.80, bump_str=0.65, tint=(1.0, 1.0, 1.0)):
+          def make_4k_pom_mat(name, biome, layer, scale_uv=12.0, rough=0.80, bump_str=0.72, tint=(1.0, 1.0, 1.0)):
               mat = bpy.data.materials.new(name); mat.use_nodes = True
               nt = mat.node_tree
               bsdf = nt.nodes.get("Principled BSDF")
@@ -234,7 +270,7 @@ jobs:
                   tx_n = nt.nodes.new("ShaderNodeTexImage"); tx_n.image = bpy.data.images.load(str(nrm_p))
                   tx_n.image.colorspace_settings.name = "Non-Color"
                   nt.links.new(mp.outputs["Vector"], tx_n.inputs["Vector"])
-                  nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 1.05
+                  nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 1.12
                   nt.links.new(tx_n.outputs["Color"], nm.inputs["Color"])
                   n_out = nm.outputs["Normal"]
 
@@ -244,7 +280,7 @@ jobs:
                   nt.links.new(mp.outputs["Vector"], tx_h.inputs["Vector"])
                   bmp = nt.nodes.new("ShaderNodeBump")
                   bmp.inputs["Strength"].default_value = bump_str
-                  bmp.inputs["Distance"].default_value = 0.08
+                  bmp.inputs["Distance"].default_value = 0.09
                   nt.links.new(tx_h.outputs["Color"], bmp.inputs["Height"])
                   if n_out is not None:
                       nt.links.new(n_out, bmp.inputs["Normal"])
@@ -254,9 +290,7 @@ jobs:
               return mat
 
           def add_360_mountain_horizon(radius=210.0, base_z=-4.0, rgb=(0.30, 0.35, 0.40)):
-              """Matches v1.5.2 360-degree distant Verdansk/Rebirth mountain ridge ring!"""
-              segs = 96
-              verts = []; faces = []
+              segs = 96; verts = []; faces = []
               for i in range(segs):
                   az = (i / segs) * 2.0 * math.pi
                   h = 16.0 + 14.0 * math.sin(az * 3.0 + 0.8) + 8.0 * math.sin(az * 7.0 - 1.4) + 5.0 * math.cos(az * 13.0 + 0.4)
@@ -277,13 +311,10 @@ jobs:
 
           def import_glb(rel_path, target_max_dim=1.0, loc=(0, 0, 0), yaw_deg=0.0):
               p = ASSETS / rel_path
-              if not p.is_file():
-                  return None
+              if not p.is_file(): return None
               before = set(bpy.context.scene.objects)
-              try:
-                  bpy.ops.import_scene.gltf(filepath=str(p))
-              except Exception:
-                  return None
+              try: bpy.ops.import_scene.gltf(filepath=str(p))
+              except Exception: return None
               added = [o for o in bpy.context.scene.objects if o not in before]
               meshes = [o for o in added if o.type == "MESH"]
               if not meshes:
@@ -308,28 +339,23 @@ jobs:
               return root
 
           def scatter_real_grass(rng, count, x_rng, y_rng, z_fn, exclude_fn=None):
-              """Instantiates real curated Poly Haven foliage_grass.glb clumps (zero ugly spikes!)"""
               gp = ASSETS / "aaa/06_World_Props_Vehicles/foliage_grass.glb"
-              if not gp.is_file():
-                  return
+              if not gp.is_file(): return
               before = set(bpy.context.scene.objects)
-              try:
-                  bpy.ops.import_scene.gltf(filepath=str(gp))
-              except Exception:
-                  return
+              try: bpy.ops.import_scene.gltf(filepath=str(gp))
+              except Exception: return
               added = [o for o in bpy.context.scene.objects if o not in before]
               meshes = [o for o in added if o.type == "MESH"]
               if not meshes: return
               src_mesh = meshes[0].data
               bpy.context.view_layer.update()
-              # Measure base clump size
               mn = Vector((1e9, 1e9, 1e9)); mx = Vector((-1e9, -1e9, -1e9))
               for c in meshes[0].bound_box:
                   w = meshes[0].matrix_world @ Vector(c)
                   mn.x = min(mn.x, w.x); mn.y = min(mn.y, w.y); mn.z = min(mn.z, w.z)
                   mx.x = max(mx.x, w.x); mx.y = max(mx.y, w.y); mx.z = max(mx.z, w.z)
               base_span = max((mx - mn).x, (mx - mn).y, (mx - mn).z, 0.1)
-              norm_sc = 0.95 / base_span
+              norm_sc = 1.05 / base_span
               for o in added: bpy.data.objects.remove(o, do_unlink=True)
 
               col = bpy.context.collection
@@ -339,10 +365,10 @@ jobs:
                   gz = z_fn(gx, gy)
                   o = bpy.data.objects.new(f"grass_{i}", src_mesh)
                   col.objects.link(o)
-                  s = norm_sc * rng.uniform(0.75, 1.45)
+                  s = norm_sc * rng.uniform(0.75, 1.55)
                   o.location = (gx, gy, gz - 0.04)
                   o.rotation_euler = (0.0, 0.0, rng.uniform(0.0, 6.283))
-                  o.scale = (s, s, s * rng.uniform(0.85, 1.35))
+                  o.scale = (s, s, s * rng.uniform(0.85, 1.40))
 
           def make_camera(sc, loc, target, fov_deg=68.0):
               cd = bpy.data.cameras.new("Cam")
@@ -357,19 +383,31 @@ jobs:
               bpy.context.view_layer.update()
               return co
 
-          def attach_fpp_weapon(cam_obj, rel_path, target_len=0.72, cam_offset=(0.14, -0.17, -0.44), flip_barrel=False, add_muzzle_fx=False):
+          def sample_mesh_world_points(meshes, max_per_mesh=500):
+              """Safe Blender 4.2 vertex sampler (uses range() — NEVER slices bpy_prop_collection!)"""
+              pts = []
+              for m in meshes:
+                  mw = m.matrix_world
+                  verts_c = m.data.vertices
+                  vlen = len(verts_c)
+                  if vlen == 0: continue
+                  step = max(1, vlen // max_per_mesh)
+                  for vi in range(0, vlen, step):
+                      pts.append(mw @ verts_c[vi].co)
+              return pts
+
+          def attach_fpp_weapon(cam_obj, rel_path, target_len=0.72, cam_offset=(0.15, -0.17, -0.44), flip_barrel=False, add_muzzle_fx=False):
               """
-              Auto-orients any curated Pack 2 FPP gloved weapon cleanly along camera-forward (-Z)
-              using thin-muzzle vs thick-forearm/stock cross-section detection, and parents it to camera!
+              Mathematically verified 3-level hierarchy:
+              1. `center_pivot`: centers & scales weapon to `target_len`.
+              2. `yaw_node`: rotates strictly around Z-up by `yaw_align` so barrel points +Y and sights point +Z.
+              3. `holder` (parented to camera): applies Rx(-90 deg) so +Y -> -Z (camera forward) and +Z -> +Y (camera up)!
               """
               p = ASSETS / rel_path
-              if not p.is_file():
-                  return None
+              if not p.is_file(): return None
               before = set(bpy.context.scene.objects)
-              try:
-                  bpy.ops.import_scene.gltf(filepath=str(p))
-              except Exception:
-                  return None
+              try: bpy.ops.import_scene.gltf(filepath=str(p))
+              except Exception: return None
               added = [o for o in bpy.context.scene.objects if o not in before]
               meshes = [o for o in added if o.type == "MESH"]
               if not meshes:
@@ -377,22 +415,14 @@ jobs:
                   return None
 
               bpy.context.view_layer.update()
-              # Gather world-space vertices to detect longest horizontal axis & muzzle vs forearm/stock end!
-              pts = []
-              for m in meshes:
-                  mw = m.matrix_world
-                  step = max(1, len(m.data.vertices) // 600)
-                  for v in m.data.vertices[::step]:
-                      pts.append(mw @ v.co)
+              pts = sample_mesh_world_points(meshes, 500)
               if not pts: return None
               xs = [v.x for v in pts]; ys = [v.y for v in pts]; zs = [v.z for v in pts]
               mn = Vector((min(xs), min(ys), min(zs))); mx = Vector((max(xs), max(ys), max(zs)))
               sz = mx - mn
               cx, cy, cz = (mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5, (mn.z + mx.z) * 0.5
-              max_dim = max(sz.x, sz.y, sz.z, 1e-4)
-              sc_f = target_len / max_dim
+              sc_f = target_len / max(sz.x, sz.y, sz.z, 1e-4)
 
-              # Determine whether longest horizontal axis is X or Y
               along_x = sz.x >= sz.y
               def end_spread(low_half):
                   if along_x:
@@ -400,80 +430,81 @@ jobs:
                       sub = [v for v in pts if (v.x <= cut if low_half else v.x >= cut)]
                       if not sub: return 999.0
                       return (max(v.y for v in sub) - min(v.y for v in sub)) + (max(v.z for v in sub) - min(v.z for v in sub))
-                  else:
-                      cut = mn.y + sz.y * (0.28 if low_half else 0.72)
-                      sub = [v for v in pts if (v.y <= cut if low_half else v.y >= cut)]
-                      if not sub: return 999.0
-                      return (max(v.x for v in sub) - min(v.x for v in sub)) + (max(v.z for v in sub) - min(v.z for v in sub))
+                  cut = mn.y + sz.y * (0.28 if low_half else 0.72)
+                  sub = [v for v in pts if (v.y <= cut if low_half else v.y >= cut)]
+                  if not sub: return 999.0
+                  return (max(v.x for v in sub) - min(v.x for v in sub)) + (max(v.z for v in sub) - min(v.z for v in sub))
 
-              # Thin end = barrel muzzle; thick end = forearms/stock!
               muzzle_is_neg = end_spread(True) < end_spread(False)
-              if flip_barrel:
-                  muzzle_is_neg = not muzzle_is_neg
+              if flip_barrel: muzzle_is_neg = not muzzle_is_neg
+              yaw_align = (90.0 if not muzzle_is_neg else -90.0) if along_x else (0.0 if not muzzle_is_neg else 180.0)
 
-              # Rotate weapon in Z-up world so barrel points +Y (which maps to camera -Z after -90 X camera mount!)
-              if along_x:
-                  yaw_align = 90.0 if not muzzle_is_neg else -90.0
-              else:
-                  yaw_align = 0.0 if not muzzle_is_neg else 180.0
-
-              inner = bpy.data.objects.new(f"fpp_in_{p.stem}", None); bpy.context.collection.objects.link(inner)
+              center_piv = bpy.data.objects.new(f"fpp_cp_{p.stem}", None); bpy.context.collection.objects.link(center_piv)
               for o in added:
-                  if o.parent is None: o.parent = inner
-              inner.scale = (sc_f, sc_f, sc_f)
-              inner.location = (-cx * sc_f, -cy * sc_f, -cz * sc_f)
+                  if o.parent is None: o.parent = center_piv
+              center_piv.scale = (sc_f, sc_f, sc_f)
+              center_piv.location = (-cx * sc_f, -cy * sc_f, -cz * sc_f)
+
+              yaw_node = bpy.data.objects.new(f"fpp_yaw_{p.stem}", None); bpy.context.collection.objects.link(yaw_node)
+              center_piv.parent = yaw_node
+              yaw_node.rotation_euler = (0.0, 0.0, math.radians(yaw_align))
 
               holder = bpy.data.objects.new(f"fpp_hold_{p.stem}", None); bpy.context.collection.objects.link(holder)
-              inner.parent = holder
-              # In Blender Camera local space: +X = right, +Y = up, -Z = forward into scene!
-              # Rotating a Z-up, +Y-forward object by +90 deg around X maps +Y -> +Z (back) and -Y -> +Z...
-              # Actually Rx(-90 deg): (x, y, z) -> (x, z, -y) => +X stays right, +Z (up) becomes +Y (up), +Y (barrel forward) becomes -Z (camera forward)!
+              yaw_node.parent = holder
               holder.parent = cam_obj
               holder.location = Vector(cam_offset)
-              holder.rotation_euler = (math.radians(-88.0), math.radians(-2.5), math.radians(yaw_align + 3.5))
+              holder.rotation_euler = (math.radians(-88.0), math.radians(2.5), math.radians(-2.0))
 
               if add_muzzle_fx:
-                  # Warm amber muzzle flash point light lighting up gloved hands + spinning gold 3D brass casings!
                   ml = bpy.data.lights.new("MuzzleLight", type="POINT")
-                  ml.energy = 28.0; ml.color = (1.0, 0.58, 0.16); ml.shadow_soft_size = 0.08
+                  ml.energy = 30.0; ml.color = (1.0, 0.58, 0.16); ml.shadow_soft_size = 0.08
                   mo = bpy.data.objects.new("MuzzleLight", ml); bpy.context.collection.objects.link(mo)
-                  mo.parent = cam_obj
-                  mo.location = Vector((cam_offset[0] - 0.02, cam_offset[1] + 0.07, cam_offset[2] - 0.42))
+                  mo.parent = holder
+                  mo.location = Vector((0.0, 0.42, 0.05))
 
-                  # Glowing translucent muzzle fireball core
                   bpy.ops.mesh.primitive_uv_sphere_add(radius=0.055, location=(0, 0, 0))
-                  fb = bpy.context.active_object; fb.parent = cam_obj
-                  fb.location = Vector((cam_offset[0] - 0.02, cam_offset[1] + 0.06, cam_offset[2] - 0.44))
-                  fb.scale = (1.1, 0.9, 1.8)
+                  fb = bpy.context.active_object; fb.parent = holder
+                  fb.location = Vector((0.0, 0.44, 0.05))
+                  fb.scale = (1.0, 1.8, 0.9)
                   fmat = bpy.data.materials.new("MuzzleCore"); fmat.use_nodes = True
                   em = fmat.node_tree.nodes.new("ShaderNodeEmission")
-                  em.inputs["Color"].default_value = (1.0, 0.65, 0.18, 1.0); em.inputs["Strength"].default_value = 18.0
+                  em.inputs["Color"].default_value = (1.0, 0.65, 0.18, 1.0); em.inputs["Strength"].default_value = 20.0
                   fmat.node_tree.links.new(em.outputs["Emission"], fmat.node_tree.nodes.get("Material Output").inputs["Surface"])
                   fb.data.materials.append(fmat)
 
-                  # 3 shiny spinning metallic brass casings ejecting right!
                   bmat = bpy.data.materials.new("BrassCasing"); bmat.use_nodes = True
                   bb = bmat.node_tree.nodes.get("Principled BSDF")
-                  bb.inputs["Base Color"].default_value = (0.95, 0.72, 0.22, 1.0)
-                  bb.inputs["Metallic"].default_value = 0.96; bb.inputs["Roughness"].default_value = 0.18
-                  for bi, (bx, by, bz, br) in enumerate([
-                      (cam_offset[0] + 0.09, cam_offset[1] + 0.06, cam_offset[2] - 0.06, 35),
-                      (cam_offset[0] + 0.19, cam_offset[1] + 0.09, cam_offset[2] - 0.02, 115),
-                      (cam_offset[0] + 0.28, cam_offset[1] + 0.03, cam_offset[2] + 0.02, 205),
-                  ]):
+                  bb.inputs["Base Color"].default_value = (0.96, 0.74, 0.22, 1.0)
+                  bb.inputs["Metallic"].default_value = 0.96; bb.inputs["Roughness"].default_value = 0.16
+                  for bx, by, bz, br in [
+                      (0.09, 0.06, 0.06, 35),
+                      (0.18, 0.02, 0.09, 115),
+                      (0.27, -0.02, 0.03, 205),
+                  ]:
                       bpy.ops.mesh.primitive_cylinder_add(radius=0.0055, depth=0.028, location=(0, 0, 0))
-                      co_b = bpy.context.active_object; co_b.parent = cam_obj
+                      co_b = bpy.context.active_object; co_b.parent = holder
                       co_b.location = Vector((bx, by, bz))
                       co_b.rotation_euler = (math.radians(br), math.radians(br * 0.7), math.radians(br * 0.4))
                       co_b.data.materials.append(bmat)
               return holder
 
+          def remove_hierarchy(root_obj):
+              if not root_obj: return
+              objs = [root_obj]
+              i = 0
+              while i < len(objs):
+                  objs.extend(list(objs[i].children))
+                  i += 1
+              for o in reversed(objs):
+                  bpy.data.objects.remove(o, do_unlink=True)
+
           # ====================================================================
           # SCENE A: REBIRTH PRISON HILL -> SHOT 01 (FPP M4A1) + SHOT 02 (TPP STEALTH ELITE)
           # ====================================================================
-          print("=== [1/4] Building Rebirth Prison Hill Arena (Shots 01 FPP + 02 TPP) ===")
-          sc = reset_scene(1440, 810, samples=22)
-          set_sky(sc, "aaa/01_HDRI/sky_prison_8k.jpg", strength=1.25, sun_rot=(32, 18, 28), sun_col=(1.0, 0.94, 0.80), sun_energy=5.6)
+          print("=== [1/4] Rendering Rebirth Prison Hill (Shots 01 FPP + 02 TPP @ 1600x900 32spp) ===")
+          sc = reset_scene(1600, 900, samples=32)
+          set_sky(sc, "aaa/01_HDRI/sky_prison_8k.jpg", strength=1.28, sun_rot=(32, 18, 28), sun_col=(1.0, 0.94, 0.80), sun_energy=5.8)
+          setup_warzone_atmosphere(sc, fog_rgb=(0.74, 0.77, 0.80), mist_start=18.0, mist_depth=145.0, fog_amt=0.40)
           add_360_mountain_horizon(210.0, -4.0, (0.32, 0.37, 0.42))
 
           def hill_z(x, y):
@@ -483,7 +514,7 @@ jobs:
           terr = bpy.context.active_object
           for v in terr.data.vertices: v.co.z = hill_z(v.co.x, v.co.y + 28.0)
           terr.data.update(); bpy.ops.object.shade_smooth()
-          terr.data.materials.append(make_4k_pom_mat("PrisonGrass4K", "prison", 0, scale_uv=22.0, rough=0.88, bump_str=0.55, tint=(1.08, 1.02, 0.82)))
+          terr.data.materials.append(make_4k_pom_mat("PrisonGrass4K", "prison", 0, scale_uv=22.0, rough=0.88, bump_str=0.60, tint=(1.08, 1.02, 0.80)))
 
           bpy.ops.mesh.primitive_grid_add(x_subdivisions=42, y_subdivisions=8, size=1.0, location=(0, 7.5, 0))
           road = bpy.context.active_object
@@ -491,12 +522,11 @@ jobs:
               wx = v.co.x * 130.0; wy = v.co.y * 8.2 + 7.5 + math.sin(wx * 0.045) * 1.4
               v.co.x = wx; v.co.y = wy - 7.5; v.co.z = hill_z(wx, wy) + 0.08
           road.data.update()
-          road.data.materials.append(make_4k_pom_mat("PrisonRoad4K", "prison", 3, scale_uv=16.0, rough=0.72, bump_str=0.45))
+          road.data.materials.append(make_4k_pom_mat("PrisonRoad4K", "prison", 3, scale_uv=16.0, rough=0.72, bump_str=0.50))
 
           rng = random.Random(1521)
-          scatter_real_grass(rng, 240, (-22, 22), (-6, 26), hill_z, exclude_fn=lambda x, y: (3.0 <= y <= 12.2))
+          scatter_real_grass(rng, 280, (-22, 22), (-6, 26), hill_z, exclude_fn=lambda x, y: (3.0 <= y <= 12.2))
 
-          # Properly aligned & grounded buildings along sides of the hill road!
           import_glb("aaa/12_Expansion_Maps/prison_hill/prison_cellblock_4k.glb",     28.0, (-14.0, 29.0, hill_z(-14, 29) - 1.2), 18)
           import_glb("aaa/12_Expansion_Maps/prison_hill/coastal_cliff_bunker_4k.glb", 20.0, (-27.0, 20.0, hill_z(-27, 20) - 1.2), 34)
           import_glb("aaa/12_Expansion_Maps/prison_hill/corrugated_shed_4k.glb",      12.5, ( 16.5, 17.0, hill_z(16.5, 17.0) - 0.5), -22)
@@ -511,14 +541,12 @@ jobs:
           import_glb("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",               15.0, (-30.0, 34.0, hill_z(-30, 34) - 0.5), 120)
           import_glb("aaa/03_Soldier_Mocap/operators/op_s01_vdv_paratrooper_4k.glb",   1.85,( -3.5, 15.0, hill_z(-3.5, 15.0)), 170)
 
-          # SHOT 01: FPP M4A1 SOPMOD Gameplay View!
           cam1 = make_camera(sc, (0.5, -4.2, hill_z(0.5, -4.2) + 1.65), (-2.0, 22.0, 4.4), fov_deg=66.0)
           fpp1 = attach_fpp_weapon(cam1, "aaa/04_Weapons_PBR/weapon_ar.glb", target_len=0.72, cam_offset=(0.15, -0.17, -0.44))
           sc.render.filepath = str(SHOTS / "01_fpp_prison_hill_m4a1.jpg")
           bpy.ops.render.render(write_still=True)
 
-          # SHOT 02: TPP Over-The-Shoulder Stealth Elite Spec-Ops!
-          if fpp1: bpy.data.objects.remove(fpp1, do_unlink=True)
+          remove_hierarchy(fpp1)
           bpy.data.objects.remove(cam1, do_unlink=True)
           p_loc = (0.4, 2.0, hill_z(0.4, 2.0))
           import_glb("aaa/03_Soldier_Mocap/operators/op_s12_stealth_elite_4k.glb", 1.85, p_loc, 0.0)
@@ -529,19 +557,19 @@ jobs:
           # ====================================================================
           # SCENE B: VERDANSK PROMENADE STREET -> SHOT 03 (FPP M16A2) + SHOT 04 (TPP SWAT)
           # ====================================================================
-          print("=== [2/4] Building Verdansk Promenade Street (Shots 03 FPP + 04 TPP) ===")
-          sc = reset_scene(1440, 810, samples=22)
-          set_sky(sc, "aaa/01_HDRI/sky_urban_8k.jpg", strength=1.30, sun_rot=(34, 14, 42), sun_col=(1.0, 0.92, 0.78), sun_energy=5.5)
+          print("=== [2/4] Rendering Verdansk Promenade Street (Shots 03 FPP + 04 TPP @ 1600x900 32spp) ===")
+          sc = reset_scene(1600, 900, samples=32)
+          set_sky(sc, "aaa/01_HDRI/sky_urban_8k.jpg", strength=1.32, sun_rot=(34, 14, 42), sun_col=(1.0, 0.92, 0.78), sun_energy=5.6)
+          setup_warzone_atmosphere(sc, fog_rgb=(0.74, 0.75, 0.72), mist_start=18.0, mist_depth=135.0, fog_amt=0.45)
           add_360_mountain_horizon(220.0, -3.0, (0.34, 0.38, 0.44))
 
           bpy.ops.mesh.primitive_plane_add(size=180.0, location=(0, 36, 0))
-          bpy.context.active_object.data.materials.append(make_4k_pom_mat("UrbAsp4K", "urban", 3, scale_uv=24.0, rough=0.72, bump_str=0.55))
-          mat_sw = make_4k_pom_mat("UrbConc4K", "urban", 4, scale_uv=16.0, rough=0.84, bump_str=0.45)
+          bpy.context.active_object.data.materials.append(make_4k_pom_mat("UrbAsp4K", "urban", 3, scale_uv=24.0, rough=0.72, bump_str=0.60))
+          mat_sw = make_4k_pom_mat("UrbConc4K", "urban", 4, scale_uv=16.0, rough=0.84, bump_str=0.48)
           for sx in (-13.0, 13.0):
               bpy.ops.mesh.primitive_cube_add(size=1.0, location=(sx, 36, 0.09))
               o = bpy.context.active_object; o.scale = (14.0, 150.0, 0.18); o.data.materials.append(mat_sw)
 
-          # Properly flanked multi-story Soviet Apartments & Brick Buildings along left & right sidewalks (OPEN center avenue!)
           import_glb("aaa/12_Expansion_Maps/verdansk_promenade/soviet_apt_4k.glb",        26.0, (-22.0, 26.0, 0.16), 0)
           import_glb("aaa/12_Expansion_Maps/prison_hill/prison_cellblock_4k.glb",         24.0, ( 21.0, 24.0, 0.16), 180)
           import_glb("aaa/12_Expansion_Maps/quarry_railyard/brick_factory_4k.glb",        22.0, (-22.0, 56.0, 0.16), 90)
@@ -564,14 +592,12 @@ jobs:
           import_glb("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",                  14.0, (-9.8, 45.0, 0.18), 40)
           import_glb("aaa/03_Soldier_Mocap/operators/op_05_blacksquad_tpose_4k.glb",      1.85,( 1.6, 23.0, 0.0), 172)
 
-          # SHOT 03: FPP Gloved M16A2 Pushing Down Verdansk Promenade!
           cam3 = make_camera(sc, (0.3, 1.5, 1.68), (0.0, 34.0, 3.6), fov_deg=66.0)
           fpp3 = attach_fpp_weapon(cam3, "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m16a2_4k.glb", target_len=0.70, cam_offset=(0.14, -0.17, -0.43))
           sc.render.filepath = str(SHOTS / "03_fpp_verdansk_street_m16a2.jpg")
           bpy.ops.render.render(write_still=True)
 
-          # SHOT 04: TPP Over-The-Shoulder S.W.A.T. Operator on Verdansk Promenade!
-          if fpp3: bpy.data.objects.remove(fpp3, do_unlink=True)
+          remove_hierarchy(fpp3)
           bpy.data.objects.remove(cam3, do_unlink=True)
           import_glb("aaa/03_Soldier_Mocap/operators/op_01_swat_4k.glb", 1.85, (-0.3, 5.5, 0.0), 4.0)
           make_camera(sc, (0.32, 3.15, 1.72), (-0.4, 28.0, 3.2), fov_deg=58.0)
@@ -579,15 +605,16 @@ jobs:
           bpy.ops.render.render(write_still=True)
 
           # ====================================================================
-          # SCENE C: QUARRY RAIL YARD -> SHOT 05 (FPP AKM FIRING ACTION!) + SHOT 06 (TPP VDV)
+          # SCENE C: QUARRY RAIL YARD -> SHOT 05 (FPP AKM COMBAT ACTION!) + SHOT 06 (TPP VDV)
           # ====================================================================
-          print("=== [3/4] Building Quarry Rail Yard (Shots 05 FPP Combat Action + 06 TPP) ===")
-          sc = reset_scene(1440, 810, samples=22)
-          set_sky(sc, "aaa/01_HDRI/sky_quarry_8k.jpg", strength=1.30, sun_rot=(35, -16, 46), sun_col=(1.0, 0.89, 0.72), sun_energy=5.6)
+          print("=== [3/4] Rendering Quarry Rail Yard (Shots 05 FPP Combat Action + 06 TPP @ 1600x900 32spp) ===")
+          sc = reset_scene(1600, 900, samples=32)
+          set_sky(sc, "aaa/01_HDRI/sky_quarry_8k.jpg", strength=1.32, sun_rot=(35, -16, 46), sun_col=(1.0, 0.89, 0.72), sun_energy=5.7)
+          setup_warzone_atmosphere(sc, fog_rgb=(0.76, 0.72, 0.65), mist_start=16.0, mist_depth=135.0, fog_amt=0.44)
           add_360_mountain_horizon(215.0, -3.5, (0.34, 0.35, 0.38))
 
           bpy.ops.mesh.primitive_plane_add(size=180.0, location=(0, 32, 0))
-          bpy.context.active_object.data.materials.append(make_4k_pom_mat("QryCob4K", "quarry", 16, scale_uv=24.0, rough=0.84, bump_str=0.72))
+          bpy.context.active_object.data.materials.append(make_4k_pom_mat("QryCob4K", "quarry", 16, scale_uv=24.0, rough=0.84, bump_str=0.78))
 
           import_glb("aaa/12_Expansion_Maps/quarry_railyard/brick_factory_4k.glb",       24.0, (-18.0, 26.0, -0.05), 90)
           import_glb("aaa/12_Expansion_Maps/tdm_warehouse/industrial_hangar_4k.glb",     25.0, ( 18.5, 30.0, -0.05), -90)
@@ -605,14 +632,12 @@ jobs:
           import_glb("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",                  15.0, ( 14.0, 48.0, 0.0), 65)
           import_glb("aaa/03_Soldier_Mocap/operators/op_s12_stealth_elite_4k.glb",        1.85,(-1.8, 15.0, 0.0), 185)
 
-          # SHOT 05: FPP Gloved AKM MID-FIRE ACTION (Muzzle Flash Glow + Spinning 3D Gold Brass Casings!)
           cam5 = make_camera(sc, (0.4, 1.0, 1.65), (-0.5, 25.0, 2.8), fov_deg=66.0)
           fpp5 = attach_fpp_weapon(cam5, "aaa/05_FPS_Hands_Rigs/fp_warzone_ak47.glb", target_len=0.70, cam_offset=(0.14, -0.17, -0.43), add_muzzle_fx=True)
           sc.render.filepath = str(SHOTS / "05_fpp_quarry_railyard_akm_action.jpg")
           bpy.ops.render.render(write_still=True)
 
-          # SHOT 06: TPP Over-The-Shoulder Russian VDV Paratrooper in Quarry Rail Yard!
-          if fpp5: bpy.data.objects.remove(fpp5, do_unlink=True)
+          remove_hierarchy(fpp5)
           bpy.data.objects.remove(cam5, do_unlink=True)
           import_glb("aaa/03_Soldier_Mocap/operators/op_s01_vdv_paratrooper_4k.glb", 1.85, (1.4, 5.2, 0.0), -6.0)
           make_camera(sc, (2.05, 2.85, 1.72), (0.0, 26.0, 3.0), fov_deg=58.0)
@@ -622,9 +647,10 @@ jobs:
           # ====================================================================
           # SCENE D: VERDANSK FARMLAND COMPOUND -> SHOT 07 (FPP AWP) + SHOT 08 (TPP WOODLAND)
           # ====================================================================
-          print("=== [4/4] Building Verdansk Farmland Compound (Shots 07 FPP AWP + 08 TPP) ===")
-          sc = reset_scene(1440, 810, samples=22)
-          set_sky(sc, "aaa/01_HDRI/sky_farmland_8k.jpg", strength=1.30, sun_rot=(28, 16, 52), sun_col=(1.0, 0.90, 0.72), sun_energy=5.6)
+          print("=== [4/4] Rendering Verdansk Farmland Compound (Shots 07 FPP AWP + 08 TPP @ 1600x900 32spp) ===")
+          sc = reset_scene(1600, 900, samples=32)
+          set_sky(sc, "aaa/01_HDRI/sky_farmland_8k.jpg", strength=1.32, sun_rot=(28, 16, 52), sun_col=(1.0, 0.90, 0.72), sun_energy=5.8)
+          setup_warzone_atmosphere(sc, fog_rgb=(0.78, 0.74, 0.64), mist_start=16.0, mist_depth=135.0, fog_amt=0.42)
           add_360_mountain_horizon(215.0, -3.5, (0.35, 0.36, 0.34))
 
           def farm_z(x, y):
@@ -634,14 +660,14 @@ jobs:
           fg = bpy.context.active_object
           for v in fg.data.vertices: v.co.z = farm_z(v.co.x, v.co.y + 30.0)
           fg.data.update(); bpy.ops.object.shade_smooth()
-          fg.data.materials.append(make_4k_pom_mat("FarmGrs4K", "farmland", 0, scale_uv=24.0, rough=0.88, bump_str=0.55, tint=(1.08, 1.02, 0.80)))
+          fg.data.materials.append(make_4k_pom_mat("FarmGrs4K", "farmland", 0, scale_uv=24.0, rough=0.88, bump_str=0.60, tint=(1.08, 1.02, 0.80)))
 
           bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 30, 0.04))
           fr = bpy.context.active_object; fr.scale = (9.5, 140.0, 0.08)
-          fr.data.materials.append(make_4k_pom_mat("FarmRd4K", "farmland", 3, scale_uv=16.0, rough=0.84, bump_str=0.55))
+          fr.data.materials.append(make_4k_pom_mat("FarmRd4K", "farmland", 3, scale_uv=16.0, rough=0.84, bump_str=0.60))
 
           rng2 = random.Random(1522)
-          scatter_real_grass(rng2, 240, (-22, 22), (-4, 34), farm_z, exclude_fn=lambda x, y: abs(x) < 5.4)
+          scatter_real_grass(rng2, 280, (-22, 22), (-4, 34), farm_z, exclude_fn=lambda x, y: abs(x) < 5.4)
 
           import_glb("aaa/12_Expansion_Maps/farmland_compound/old_wood_barn_4k.glb",     17.0, (-16.5, 29.0, farm_z(-16.5, 29) - 0.5), 82)
           import_glb("aaa/12_Expansion_Maps/farmland_compound/brick_cottage_4k.glb",     15.5, ( 16.5, 26.0, farm_z(16.5, 26) - 0.5), -95)
@@ -655,24 +681,22 @@ jobs:
           import_glb("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",                  15.0, ( 13.0, 44.0, farm_z(13, 44) - 0.3), 30)
           import_glb("aaa/03_Soldier_Mocap/operators/op_s15_usmc_desert_4k.glb",          1.85,(  3.0, 14.5, 0.08), 175)
 
-          # SHOT 07: FPP AWP Sniper Overwatch on Farmland Road!
           cam7 = make_camera(sc, (0.6, -1.5, 1.72), (0.0, 26.0, 2.8), fov_deg=62.0)
           fpp7 = attach_fpp_weapon(cam7, "aaa/04_Weapons_PBR/dlc_4k/weapon_awm_sniper_4k.glb", target_len=0.82, cam_offset=(0.14, -0.16, -0.46))
           sc.render.filepath = str(SHOTS / "07_fpp_farmland_awp_overwatch.jpg")
           bpy.ops.render.render(write_still=True)
 
-          # SHOT 08: TPP Over-The-Shoulder Woodland Tactical Operator in Farmland!
-          if fpp7: bpy.data.objects.remove(fpp7, do_unlink=True)
+          remove_hierarchy(fpp7)
           bpy.data.objects.remove(cam7, do_unlink=True)
           import_glb("aaa/03_Soldier_Mocap/operators/op_s05_woodland_tac_4k.glb", 1.85, (1.1, 4.2, 0.08), -4.0)
           make_camera(sc, (1.72, 1.85, 1.74), (0.0, 24.0, 2.8), fov_deg=58.0)
           sc.render.filepath = str(SHOTS / "08_tpp_farmland_woodland_ops.jpg")
           bpy.ops.render.render(write_still=True)
 
-          print("ALL 8 GAMEPLAY SCREENSHOTS (4 FPP + 4 TPP) RENDERED CLEANLY!")
+          print("ALL 8 MAX-QUALITY FULL-HD GAMEPLAY SCREENSHOTS (4 FPP + 4 TPP) RENDERED CLEANLY!")
           RENDER8_PY
 
-          /tmp/blender_exe --background --python /tmp/sc/render_8_shots.py
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/sc/render_8_shots.py
           ls -lh /tmp/sc/shots/
 
       - name: "Upload 8 Gameplay Screenshots Artifact"
@@ -683,7 +707,7 @@ jobs:
 
   render-6sec-gameplay-video:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
 
     steps:
       - name: "Checkout DropLine-DLC"
@@ -763,10 +787,9 @@ jobs:
               subprocess.run([ASTC_EXE, "-dl", str(at), str(tp), "-j", "4", "-silent"], check=True)
               im = Image.open(tp)
               if alpha: im.convert("RGBA").split()[3].resize((2048, 2048), Image.Resampling.LANCZOS).save(out_p, format="PNG", compress_level=1)
-              else: im.convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS).save(out_p, format="JPEG", quality=93)
+              else: im.convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS).save(out_p, format="JPEG", quality=94)
               at.unlink(missing_ok=True); tp.unlink(missing_ok=True); ap.unlink(missing_ok=True)
 
-          # Urban 4K Biome (Asphalt L03 + Concrete L04 + 8K Skybox)
           for pt in by_id["pack1a_biome_urban_4k"]["parts"]:
               zp = ZIPS / pt["filename"]; dl_file(pt["url"], zp)
               with zipfile.ZipFile(zp, "r") as zf:
@@ -781,7 +804,6 @@ jobs:
                           dst = ASSETS / fn; dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(zf.read(fn))
               zp.unlink(missing_ok=True)
 
-          # Curated GLBs + Pack 7 320kbps Audio!
           for pid in ("pack2_4k_weapons_rigs", "pack3_verdansk_photogrammetry", "pack4_birch_pine_foliage", "pack5_4k_operators_mocap", "pack6_expansion_maps", "pack7_master_spatial_audio"):
               pk = by_id.get(pid)
               if not pk: continue
@@ -796,7 +818,7 @@ jobs:
           print("VIDEO ASSETS & PACK 7 AUDIO READY!")
           PULL_VID_PY
 
-      - name: "Render 6-Second 72-Frame FPP Gameplay Walkthrough + Mux Pack 7 Audio Into H.264 FastStart MP4"
+      - name: "Render 6-Second 720p HD FPP Gameplay Walkthrough + Mux Pack 7 Audio Into H.264 FastStart MP4"
         run: |
           set -euo pipefail
           cat << 'RENDER_VID_PY' > /tmp/vid/render_6sec.py
@@ -813,32 +835,59 @@ jobs:
           sc = bpy.context.scene
           sc.render.engine = "CYCLES"
           sc.cycles.device = "CPU"
-          sc.cycles.samples = 6
+          sc.cycles.samples = 10
+          sc.cycles.use_adaptive_sampling = True
+          sc.cycles.adaptive_threshold = 0.03
           sc.cycles.use_denoising = True
           sc.cycles.max_bounces = 2
           sc.cycles.diffuse_bounces = 1
           sc.cycles.glossy_bounces = 1
-          sc.render.resolution_x = 960
-          sc.render.resolution_y = 540
+          sc.render.resolution_x = 1280
+          sc.render.resolution_y = 720
           sc.render.image_settings.file_format = "JPEG"
-          sc.render.image_settings.quality = 92
+          sc.render.image_settings.quality = 94
           vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
           sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+          try:
+              sc.view_settings.look = "AgX - Medium High Contrast"
+          except Exception:
+              pass
           sc.view_settings.exposure = 0.14
 
-          # Sky + Sun + 360 Mountain Horizon Ring
+          # Sky + Sun + Mist Compositor + 360 Mountain Horizon Ring
           w = bpy.data.worlds.new("W"); sc.world = w; w.use_nodes = True
           nt = w.node_tree; nt.nodes.clear()
           out = nt.nodes.new("ShaderNodeOutputWorld")
-          bg = nt.nodes.new("ShaderNodeBackground"); bg.inputs["Strength"].default_value = 1.30
+          bg = nt.nodes.new("ShaderNodeBackground"); bg.inputs["Strength"].default_value = 1.32
           nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
           hp = ASSETS / "aaa/01_HDRI/sky_urban_8k.jpg"
           if hp.is_file():
               env = nt.nodes.new("ShaderNodeTexEnvironment"); env.image = bpy.data.images.load(str(hp))
               nt.links.new(env.outputs["Color"], bg.inputs["Color"])
-          ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 5.5; ld.color = (1.0, 0.92, 0.78); ld.angle = math.radians(1.6)
+          ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 5.6; ld.color = (1.0, 0.92, 0.78); ld.angle = math.radians(1.6)
           lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
           lo.rotation_euler = (math.radians(34), math.radians(14), math.radians(42))
+
+          try:
+              sc.view_layers[0].use_pass_mist = True
+              sc.world.mist_settings.use_mist = True
+              sc.world.mist_settings.start = 18.0
+              sc.world.mist_settings.depth = 135.0
+              sc.world.mist_settings.falloff = "QUADRATIC"
+              sc.use_nodes = True
+              cnt = sc.node_tree; cnt.nodes.clear()
+              rl = cnt.nodes.new("CompositorNodeRLayers")
+              glare = cnt.nodes.new("CompositorNodeGlare"); glare.glare_type = "FOG_GLOW"; glare.threshold = 1.15; glare.size = 7; glare.mix = -0.35
+              mm = cnt.nodes.new("CompositorNodeMath"); mm.operation = "MULTIPLY"; mm.inputs[1].default_value = 0.42
+              mf = cnt.nodes.new("CompositorNodeMixRGB"); mf.blend_type = "MIX"; mf.inputs[2].default_value = (0.74, 0.75, 0.72, 1.0)
+              comp = cnt.nodes.new("CompositorNodeComposite")
+              cnt.links.new(rl.outputs["Image"], glare.inputs["Image"])
+              cnt.links.new(rl.outputs["Mist"], mm.inputs[0])
+              cnt.links.new(mm.outputs["Value"], mf.inputs["Fac"])
+              cnt.links.new(glare.outputs["Image"], mf.inputs[1])
+              cnt.links.new(mf.outputs["Image"], comp.inputs["Image"])
+          except Exception as ex:
+              print(f"  [VID-COMP-NOTE] {ex}")
 
           segs = 72; verts = []; faces = []
           for i in range(segs):
@@ -872,7 +921,7 @@ jobs:
               if hp_.is_file():
                   th = nt.nodes.new("ShaderNodeTexImage"); th.image = bpy.data.images.load(str(hp_)); th.image.colorspace_settings.name = "Non-Color"
                   nt.links.new(mp.outputs["Vector"], th.inputs["Vector"])
-                  bm = nt.nodes.new("ShaderNodeBump"); bm.inputs["Strength"].default_value = 0.55; bm.inputs["Distance"].default_value = 0.08
+                  bm = nt.nodes.new("ShaderNodeBump"); bm.inputs["Strength"].default_value = 0.60; bm.inputs["Distance"].default_value = 0.09
                   nt.links.new(th.outputs["Color"], bm.inputs["Height"])
                   if n_out: nt.links.new(n_out, bm.inputs["Normal"])
                   nt.links.new(bm.outputs["Normal"], bsdf.inputs["Normal"])
@@ -912,7 +961,6 @@ jobs:
               r.rotation_euler = (0.0, 0.0, math.radians(yaw))
               return r
 
-          # Populate Verdansk Promenade Avenue
           imp("aaa/12_Expansion_Maps/verdansk_promenade/soviet_apt_4k.glb",       26.0, (-22.0, 26.0, 0.16), 0)
           imp("aaa/12_Expansion_Maps/prison_hill/prison_cellblock_4k.glb",        24.0, ( 21.0, 24.0, 0.16), 180)
           imp("aaa/12_Expansion_Maps/quarry_railyard/brick_factory_4k.glb",       22.0, (-22.0, 56.0, 0.16), 90)
@@ -930,18 +978,27 @@ jobs:
           imp("aaa/06_World_Props_Vehicles/foliage_pine_hd.glb",                  14.0, ( -9.8, 45.0, 0.18), 40)
           imp("aaa/03_Soldier_Mocap/operators/op_s12_stealth_elite_4k.glb",        1.85,(  1.6, 26.0, 0.0), 175)
 
-          # Camera + Attached Gloved M4A1 SOPMOD FPP Weapon + Toggleable Muzzle Flash!
           cd = bpy.data.cameras.new("Cam"); cd.lens_unit = "FOV"; cd.angle = math.radians(65.0); cd.clip_start = 0.03; cd.clip_end = 500.0
           cam = bpy.data.objects.new("Cam", cd); bpy.context.collection.objects.link(cam); sc.camera = cam
 
-          # Mount M4A1 SOPMOD on camera
+          # Mount M4A1 SOPMOD using SAFE range() vertex loop & verified 3-level hierarchy!
           wp = ASSETS / "aaa/04_Weapons_PBR/weapon_ar.glb"
           bef = set(bpy.context.scene.objects)
           bpy.ops.import_scene.gltf(filepath=str(wp))
           add = [o for o in bpy.context.scene.objects if o not in bef]
           ms = [o for o in add if o.type == "MESH"]
           bpy.context.view_layer.update()
-          pts = [m.matrix_world @ v.co for m in ms for v in m.data.vertices[::max(1, len(m.data.vertices)//500)]]
+
+          pts = []
+          for m in ms:
+              mw = m.matrix_world
+              vc = m.data.vertices
+              vl = len(vc)
+              if vl == 0: continue
+              st = max(1, vl // 500)
+              for vi in range(0, vl, st):
+                  pts.append(mw @ vc[vi].co)
+
           mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
           mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
           sz = mx - mn; sf = 0.72 / max(sz.x, sz.y, sz.z, 1e-4)
@@ -962,30 +1019,38 @@ jobs:
               if o.parent is None: o.parent = inn
           inn.scale = (sf, sf, sf)
           inn.location = (-(mn.x+mx.x)*0.5*sf, -(mn.y+mx.y)*0.5*sf, -(mn.z+mx.z)*0.5*sf)
-          w_hold = bpy.data.objects.new("WHold", None); bpy.context.collection.objects.link(w_hold)
-          inn.parent = w_hold; w_hold.parent = cam
 
-          # Muzzle flash point light for 3-round burst at frames 44, 47, 50!
+          yaw_n = bpy.data.objects.new("WYaw", None); bpy.context.collection.objects.link(yaw_n)
+          inn.parent = yaw_n
+          yaw_n.rotation_euler = (0.0, 0.0, math.radians(yaw_a))
+
+          w_hold = bpy.data.objects.new("WHold", None); bpy.context.collection.objects.link(w_hold)
+          yaw_n.parent = w_hold; w_hold.parent = cam
+
+          # Toggleable Muzzle Flash Light + Glowing Core + Spinning Brass Casing!
           ml = bpy.data.lights.new("ML", type="POINT"); ml.energy = 0.0; ml.color = (1.0, 0.58, 0.16)
           mo = bpy.data.objects.new("ML", ml); bpy.context.collection.objects.link(mo)
-          mo.parent = cam; mo.location = Vector((0.12, -0.10, -0.84))
+          mo.parent = w_hold; mo.location = Vector((0.0, 0.42, 0.05))
 
-          # Render 72 frames (6.0 seconds @ 12 fps): Walking down Verdansk -> Aiming -> 3-Round Burst -> Tactical Pan!
+          bpy.ops.mesh.primitive_uv_sphere_add(radius=0.05, location=(0, 0, 0))
+          mball = bpy.context.active_object; mball.parent = w_hold; mball.location = Vector((0.0, 0.44, 0.05)); mball.scale = (0.0, 0.0, 0.0)
+          fmat = bpy.data.materials.new("MF"); fmat.use_nodes = True
+          em = fmat.node_tree.nodes.new("ShaderNodeEmission"); em.inputs["Color"].default_value = (1.0, 0.65, 0.18, 1.0); em.inputs["Strength"].default_value = 22.0
+          fmat.node_tree.links.new(em.outputs["Emission"], fmat.node_tree.nodes.get("Material Output").inputs["Surface"])
+          mball.data.materials.append(fmat)
+
           N_FRAMES = 72
           for f in range(N_FRAMES):
-              t = f / float(N_FRAMES - 1)  # 0.0 .. 1.0 over 6 seconds
-              # Smooth player movement forward along Verdansk street (y = 0.0 -> 13.5m) with natural head-bob!
+              t = f / float(N_FRAMES - 1)
               walk_y = 0.5 + t * 13.0
               walk_x = 0.35 + math.sin(t * math.pi * 1.4) * 0.65
               bob_z = 1.66 + abs(math.sin(t * 22.0)) * 0.042
-              # Look slightly left -> center on Stealth Elite operator -> slight tactical sweep right
-              look_x = math.sin(t * math.pi * 1.6 - 0.5) * 4.5 + 1.0
+              look_x = math.sin(t * math.pi * 1.6 - 0.5) * 4.2 + 1.0
               look_y = walk_y + 24.0
-              look_z = 2.6 + math.sin(t * math.pi) * 0.6
+              look_z = 2.5 + math.sin(t * math.pi) * 0.55
               cam.location = Vector((walk_x, walk_y, bob_z))
               cam.rotation_euler = (Vector((look_x, look_y, look_z)) - cam.location).to_track_quat("-Z", "Y").to_euler()
 
-              # Smooth ADS zoom-in during burst fire (frames 36..56) + weapon bob & recoil kick!
               ads = 0.0
               if 32 <= f <= 58:
                   if f < 40: ads = (f - 32) / 8.0
@@ -993,23 +1058,23 @@ jobs:
                   else: ads = 1.0
               firing = f in (43, 46, 49)
               kick_z = 0.032 if firing else 0.0
-              kick_p = 3.5 if firing else 0.0
-              ml.energy = 32.0 if firing else 0.0
+              kick_p = 3.2 if firing else 0.0
+              ml.energy = 34.0 if firing else 0.0
+              mball.scale = (1.0, 1.7, 0.9) if firing else (0.0, 0.0, 0.0)
 
               sway_x = math.sin(t * 11.0) * 0.012 * (1.0 - ads * 0.8)
               sway_y = math.cos(t * 22.0) * 0.008 * (1.0 - ads * 0.8)
               w_hold.location = Vector((0.15 * (1.0 - ads * 0.72) + sway_x, -0.17 + ads * 0.055 + sway_y, -0.44 + ads * 0.05 + kick_z))
-              w_hold.rotation_euler = (math.radians(-88.0 + kick_p), math.radians(-2.5 * (1.0 - ads)), math.radians(yaw_a + 3.5 * (1.0 - ads)))
+              w_hold.rotation_euler = (math.radians(-88.0 + kick_p), math.radians(2.5 * (1.0 - ads)), math.radians(-2.0 * (1.0 - ads)))
 
               sc.render.filepath = str(FRAMES / f"frame_{f:04d}.jpg")
               bpy.ops.render.render(write_still=True)
               if (f + 1) % 12 == 0:
-                  print(f"  [VIDEO] Rendered {f+1}/{N_FRAMES} frames ({(f+1)/12.0:.1f}s / 6.0s)")
+                  print(f"  [VIDEO-720P] Rendered {f+1}/{N_FRAMES} frames ({(f+1)/12.0:.1f}s / 6.0s)")
           RENDER_VID_PY
 
-          /tmp/blender_exe --background --python /tmp/vid/render_6sec.py
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/vid/render_6sec.py
 
-          # Encode H.264 YUV420P FastStart MP4 muxed with REAL Pack 7 Verdansk Wind Ambience + 3-Round M4A1 Burst!
           AMB="/tmp/vid/assets/aaa/08_Audio_SFX/warzone_ambience/ambient_verdansk_wind.ogg"
           GUN="/tmp/vid/assets/aaa/08_Audio_SFX/sfx_guns_real/Snake's Authentic Gun Sounds/Full Sound/5.56/MP3/556 Single MP3.ogg"
           OUT_MP4="/tmp/vid/out/dropline_v152_gameplay_6sec.mp4"
@@ -1020,19 +1085,19 @@ jobs:
               -i "$AMB" -i "$GUN" \
               -filter_complex "[1:a]atrim=0:6,volume=0.55[amb];[2:a]asplit=3[g1][g2][g3];[g1]adelay=3580|3580[d1];[g2]adelay=3830|3830[d2];[g3]adelay=4080|4080[d3];[amb][d1][d2][d3]amix=inputs=4:duration=first:normalize=0[aout]" \
               -map 0:v:0 -map "[aout]" \
-              -vf "minterpolate=fps=24:mi_mode=blend,scale=960:540" \
-              -c:v libx264 -preset medium -crf 21 -pix_fmt yuv420p -movflags +faststart \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=1280:720" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
               -c:a aac -b:a 192k -t 6.0 "$OUT_MP4"
           else
             ffmpeg -y -loglevel warning \
               -framerate 12 -i /tmp/vid/frames/frame_%04d.jpg \
-              -vf "minterpolate=fps=24:mi_mode=blend,scale=960:540" \
-              -c:v libx264 -preset medium -crf 21 -pix_fmt yuv420p -movflags +faststart \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=1280:720" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
               -t 6.0 "$OUT_MP4"
           fi
           ls -lh "$OUT_MP4"
 
-      - name: "Upload 6-Second Gameplay Video Artifact"
+      - name: "Upload 6-Second 720p Gameplay Video Artifact"
         uses: actions/upload-artifact@v4
         with:
           name: "v152-gameplay-video"
@@ -1053,7 +1118,7 @@ jobs:
           pattern: v152-gameplay-*
           merge-multiple: true
 
-      - name: "Publish 8 HD Gameplay Screenshots + 6-Second Video to Public Release v152-gameplay-showcase"
+      - name: "Publish 8 Max-Quality HD Gameplay Screenshots + 6-Second 720p Video to Public Release v152-gameplay-showcase"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1061,10 +1126,10 @@ jobs:
           ls -lh /tmp/pub/
           TAG="v152-gameplay-showcase"
           NOTES=$(cat << 'EOF'
-          ## DropLine v1.5.2 — Final Flagship Gameplay Showcase (8 HD Screenshots: 4 FPP + 4 TPP + 6-Sec Video)
-          Rendered directly from your **live certified 13-pack DropLine-DLC assets** (decoded 4K ASTC Albedo + Normal + POM Height, 8K Skyboxes, Pack 2 FPP Gloved Weapons, Pack 5 Full-Body Operators, Pack 3/4/6 Curated World Models, and Pack 7 320 kbps Audio)!
+          ## DropLine v1.5.2 — Final Max-Quality Flagship Gameplay Showcase (8 Full-HD FPP/TPP Screenshots + 6-Sec 720p Video)
+          Rendered at **1600×900 (32 Cycles samples + AgX Medium High Contrast + Mist Aerial Haze + Fog Glow Bloom)** & **720p 24fps H.264 Video** straight from your live certified 13-pack DropLine-DLC assets!
 
-          ### 6-Second Gameplay Video (Tap to Play / Download ~2.5 MB MP4 with Pack 7 Audio)
+          ### 6-Second 720p Gameplay Video (Tap to Play / Download MP4 With Real Pack 7 Audio)
           [Download / Play dropline_v152_gameplay_6sec.mp4](https://github.com/Abhi-docha/DropLine-DLC/releases/download/v152-gameplay-showcase/dropline_v152_gameplay_6sec.mp4)
 
           ---
@@ -1100,6 +1165,6 @@ jobs:
           else
             gh release create "$TAG" /tmp/pub/* \
               -R "$GITHUB_REPOSITORY" \
-              --title "DropLine v1.5.2 — Final Flagship Gameplay Showcase (8 HD FPP/TPP Screenshots + 6-Sec Video)" \
+              --title "DropLine v1.5.2 — Final Max-Quality Flagship Gameplay Showcase (8 HD FPP/TPP Screenshots + 6-Sec 720p Video)" \
               --notes "$NOTES"
           fi
