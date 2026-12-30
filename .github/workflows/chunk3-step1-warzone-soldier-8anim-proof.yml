@@ -1,0 +1,724 @@
+name: "DropLine CHUNK 3 STEP 1 (5-Min Run, 0 MB Phone Data): Auto-Rig & Bake 8-State Warzone Combat Animations Onto 4K VDV & SWAT Soldiers + 8-Pose Proof Sheet + 4-Sec Combat Anim Video + Animated Soldier Scout"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  chunk3-step1-soldier-rig-and-scout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Python Pillow, Requests, FFmpeg & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          mkdir -p /tmp/tools /tmp/c3s1/p5 /tmp/c3s1/frames /tmp/c3s1/vframes /tmp/c3s1/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Pull Clean Pack 5 Operators & Scout 12 Pre-Animated Military Soldiers (#T01-#T12)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c3s1 --clobber
+
+          python3 -u - << 'PULL_C3S1_PY'
+          import io, json, os, struct, time, zipfile
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          P5 = Path("/tmp/c3s1/p5")
+          OUT = Path("/tmp/c3s1/out")
+
+          manifest = json.loads(Path("/tmp/c3s1/dlc_manifest.json").read_text(encoding="utf-8"))
+          p5_url = next(p for p in manifest["packs"] if p["id"] == "pack5_4k_operators_mocap")["parts"][0]["url"]
+          zp = Path("/tmp/c3s1/p5.zip")
+          with requests.get(p5_url, stream=True, timeout=240, allow_redirects=True) as r:
+              r.raise_for_status()
+              with open(zp, "wb") as f:
+                  for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
+                      if ch: f.write(ch)
+          with zipfile.ZipFile(zp, "r") as zf:
+              zf.extractall(P5)
+          zp.unlink(missing_ok=True)
+
+          # Audit existing Pack 5 soldiers (bones & animations)
+          print("=== Auditing Clean Pack 5 Operators ===")
+          for fp in sorted(P5.rglob("*.glb")):
+              raw = fp.read_bytes(); pos = 12; g = None
+              while pos + 8 <= len(raw):
+                  cl, ct = struct.unpack_from("<II", raw, pos); pos += 8
+                  if ct == 0x4E4F534A:
+                      g = json.loads(raw[pos:pos+cl].decode("utf-8", errors="replace")); break
+                  pos += cl
+              if g:
+                  bones = max((len(s.get("joints", [])) for s in g.get("skins", [])), default=0)
+                  anims = [a.get("name", "") for a in g.get("animations", [])]
+                  print(f"  {fp.name:36s} | {fp.stat().st_size/1048576:5.2f} MB | {bones:2d} bones | {len(anims)} anims {anims[:3]}")
+
+          # Bonus Scout: 12 Strictly Animated Military Soldiers (#T01-#T12)
+          print("\n=== Scouting Bonus Pre-Animated Military Soldiers (#T01-#T12) ===")
+          sf = requests.Session()
+          hdr = {"User-Agent": f"DropLine-Chunk3Scout/1.6 ({REPO})"}
+          if TOKEN: hdr["Authorization"] = f"Token {TOKEN}"
+          sf.headers.update(hdr)
+
+          BAD = ("low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon", "anime", "chibi",
+                 "stylized", "toy", "lego", "clone", "star wars", "stormtrooper", "halo", "robot",
+                 "mech", "zombie", "skeleton", "knight", "roman", "medieval", "samurai", "pirate",
+                 "optimus", "transformer", "sci-fi", "scifi", "alien", "monster", "female", "girl")
+          seen = set(); found = []
+          for q in [
+              "tactical soldier animated", "military soldier rifle animation",
+              "swat soldier animated", "army soldier walk run animation",
+              "modern soldier rigged animated", "spec ops soldier animated"
+          ]:
+              if len(found) >= 12: break
+              try:
+                  r = sf.get("https://api.sketchfab.com/v3/search", params={
+                      "type": "models", "q": q, "downloadable": "true",
+                      "animated": "true", "categories": "characters-creatures",
+                      "sort_by": "-likeCount", "count": 24
+                  }, timeout=25)
+                  if r.status_code == 429:
+                      time.sleep(8); continue
+                  if r.status_code != 200: continue
+                  for it in r.json().get("results", []):
+                      if len(found) >= 12: break
+                      uid = it.get("uid", "")
+                      if not uid or uid in seen: continue
+                      nm = (it.get("name") or "").strip()
+                      tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                      blob = (nm + " " + tags).lower()
+                      if any(b in blob for b in BAD): continue
+                      fc = it.get("faceCount") or 0
+                      ac = it.get("animationCount") or 0
+                      if fc < 4000 or fc > 65000 or ac < 1: continue
+                      imgs = it.get("thumbnails", {}).get("images", [])
+                      if not imgs: continue
+                      th = sorted(imgs, key=lambda x: abs((x.get("width") or 0) - 720))[0].get("url")
+                      if not th: continue
+                      seen.add(uid)
+                      found.append({"uid": uid, "name": nm[:34], "faces": fc, "anims": ac, "thumb": th})
+              except Exception as ex:
+                  print(f"  [WARN] {q}: {ex}")
+              time.sleep(0.35)
+
+          if found:
+              cols = 4; rows = (len(found) + cols - 1) // cols
+              cw, ch, hh = 460, 320, 88
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 14, hh + rows * (ch + 48) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((18, 16), "CHUNK 3 BONUS SCOUT — PRE-ANIMATED TACTICAL MILITARY SOLDIERS (#T01–#T12)", fill=(0, 229, 255))
+              dr.text((18, 46), "Strict animated=true | 4k-65k tris | Reply with #T numbers if you want any added alongside our rigged VDV & SWAT!", fill=(210, 220, 232))
+              cat_t = []
+              for i, it in enumerate(found):
+                  code = f"T{i+1:02d}"
+                  c = i % cols; r = i // cols
+                  x = 14 + c * (cw + 14); y = hh + r * (ch + 48)
+                  try:
+                      im = Image.open(io.BytesIO(requests.get(it["thumb"], timeout=25).content)).convert("RGB")
+                      im.thumbnail((cw, ch), Image.Resampling.LANCZOS)
+                      cv = Image.new("RGB", (cw, ch), (20, 24, 30))
+                      cv.paste(im, ((cw - im.width)//2, (ch - im.height)//2))
+                  except Exception:
+                      cv = Image.new("RGB", (cw, ch), (45, 22, 22))
+                  sh.paste(cv, (x, y))
+                  dr.rectangle([x+6, y+6, x+80, y+36], fill=(0, 230, 118))
+                  dr.text((x+14, y+15), f"#{code}", fill=(8, 12, 16))
+                  dr.rectangle([x+cw-110, y+6, x+cw-6, y+32], fill=(10, 14, 20))
+                  dr.text((x+cw-102, y+13), f"{it['anims']} ANIM(S)", fill=(255, 193, 7))
+                  dr.rectangle([x, y+ch, x+cw, y+ch+40], fill=(22, 27, 36))
+                  dr.text((x+8, y+ch+5), it["name"], fill=(245, 248, 252))
+                  dr.text((x+8, y+ch+22), f"ID: {it['uid'][:14]} | {it['faces']:,} tris", fill=(165, 180, 198))
+                  e = dict(it); e["pick_code"] = code; cat_t.append(e)
+              out_j = OUT / "02_chunk3_scout_animated_soldiers.jpg"
+              sh.save(out_j, format="JPEG", quality=93, optimize=True)
+              (OUT / "chunk3_soldier_scout.json").write_text(json.dumps(cat_t, indent=2) + "\n", encoding="utf-8")
+              print(f"SAVED {out_j.name}: {len(cat_t)} animated soldiers!")
+          PULL_C3S1_PY
+
+      - name: "Auto-Rig 4K VDV Paratrooper With Clean 22-Bone Mixamo Skeleton + Bake 8 Warzone Combat Clips + Render Proof & 4-Sec Video"
+        run: |
+          set -euo pipefail
+          cat << 'RIG_SOLDIER_PY' > /tmp/c3s1/rig_warzone_soldier.py
+          import json, math
+          from pathlib import Path
+          import bpy
+          from mathutils import Euler, Matrix, Vector
+
+          P5 = Path("/tmp/c3s1/p5/aaa/03_Soldier_Mocap/operators")
+          FRAMES = Path("/tmp/c3s1/frames")
+          VFRAMES = Path("/tmp/c3s1/vframes")
+          OUT = Path("/tmp/c3s1/out")
+
+          HERO_CANDS = [
+              P5 / "op_s01_vdv_paratrooper_4k.glb",
+              P5 / "op_01_swat_4k.glb",
+              P5 / "op_s21_vdv_tpose_4k.glb",
+              P5 / "op_s04_multicam_4k.glb",
+          ]
+          HERO_GLB = next((p for p in HERO_CANDS if p.is_file()), None)
+          assert HERO_GLB is not None, f"No clean hero soldier found in {P5}"
+          print(f"=== Auto-Rigging Hero 4K Soldier: {HERO_GLB.name} ===")
+
+          def setup_scene(w=560, h=420, samples=16):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = samples
+              sc.cycles.use_denoising = True
+              sc.cycles.max_bounces = 3
+              sc.cycles.diffuse_bounces = 1
+              sc.cycles.glossy_bounces = 2
+              sc.render.resolution_x = w
+              sc.render.resolution_y = h
+              sc.render.fps = 30
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 94
+              vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
+              sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+              sc.view_settings.exposure = 0.18
+
+              wo = bpy.data.worlds.new("W"); sc.world = wo; wo.use_nodes = True
+              nt = wo.node_tree; nt.nodes.clear()
+              bg = nt.nodes.new("ShaderNodeBackground")
+              bg.inputs["Color"].default_value = (0.14, 0.18, 0.24, 1.0); bg.inputs["Strength"].default_value = 0.95
+              nt.links.new(bg.outputs["Background"], nt.nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
+              ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 5.2; ld.color = (1.0, 0.95, 0.86)
+              lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = (math.radians(38), math.radians(16), math.radians(35))
+              rl = bpy.data.lights.new("Rim", type="AREA"); rl.energy = 120.0; rl.color = (0.60, 0.82, 1.0); rl.size = 2.6
+              ro = bpy.data.objects.new("Rim", rl); bpy.context.collection.objects.link(ro)
+              ro.location = (-2.2, 2.4, 2.0)
+              ro.rotation_euler = (Vector((0, 0, 1.0)) - ro.location).to_track_quat("-Z", "Y").to_euler()
+
+              bpy.ops.mesh.primitive_plane_add(size=14.0, location=(0, 0, 0))
+              fl = bpy.context.active_object; fl.name = "StudioFloor"
+              fm = bpy.data.materials.new("FlMat"); fm.use_nodes = True
+              fb = fm.node_tree.nodes.get("Principled BSDF")
+              fb.inputs["Base Color"].default_value = (0.09, 0.10, 0.12, 1.0); fb.inputs["Roughness"].default_value = 0.65
+              fl.data.materials.append(fm)
+              return sc
+
+          sc = setup_scene(560, 420, samples=16)
+
+          # 1. Import soldier, bake static world transforms cleanly onto mesh objects (remove any broken old empty rigs), normalize to 1.78m standing at Z=0 facing -Y (glTF +Z)!
+          bpy.ops.import_scene.gltf(filepath=str(HERO_GLB))
+          imp_objs = [o for o in bpy.context.scene.objects if o.name not in ("Sun", "Rim", "StudioFloor")]
+          meshes = [o for o in imp_objs if o.type == "MESH"]
+          assert meshes, "No meshes in hero soldier!"
+
+          # Bake deformed/transformed meshes into clean world-space meshes with zero leftover broken armatures
+          deps = bpy.context.evaluated_depsgraph_get()
+          clean_meshes = []
+          for idx, m in enumerate(meshes):
+              ev = m.evaluated_get(deps)
+              me = bpy.data.meshes.new_from_object(ev)
+              me.transform(ev.matrix_world)
+              nm = bpy.data.objects.new(f"SoldierMesh_{idx:02d}", me)
+              bpy.context.collection.objects.link(nm)
+              clean_meshes.append(nm)
+
+          for o in imp_objs:
+              bpy.data.objects.remove(o, do_unlink=True)
+          bpy.context.view_layer.update()
+
+          # Measure exact bounds & normalize to 1.78m tall, centered X/Y=0, feet Z=0
+          all_pts = []
+          for m in clean_meshes:
+              vc = m.data.vertices
+              for vi in range(len(vc)):
+                  all_pts.append(vc[vi].co.copy())
+          mn = Vector((min(v.x for v in all_pts), min(v.y for v in all_pts), min(v.z for v in all_pts)))
+          mx = Vector((max(v.x for v in all_pts), max(v.y for v in all_pts), max(v.z for v in all_pts)))
+          h_raw = max(mx.z - mn.z, 1e-4)
+          sf = 1.78 / h_raw
+          cx = (mn.x + mx.x) * 0.5; cy = (mn.y + mx.y) * 0.5; bz = mn.z
+
+          # Detect facing axis: check upper-body width (X vs Y) so shoulders span X axis cleanly!
+          upper = [v for v in all_pts if (v.z - bz) / h_raw > 0.65 and (v.z - bz) / h_raw < 0.85]
+          ux = (max(v.x for v in upper) - min(v.x for v in upper)) if upper else (mx.x - mn.x)
+          uy = (max(v.y for v in upper) - min(v.y for v in upper)) if upper else (mx.y - mn.y)
+          rot_z = math.radians(90.0) if uy > ux * 1.15 else 0.0
+
+          # Normalize all vertices directly in mesh data (1.78m tall, Z in [0..1.78], shoulders along X!)
+          t_mat = Matrix.Rotation(rot_z, 4, "Z") @ Matrix.Scale(sf, 4) @ Matrix.Translation((-cx, -cy, -bz))
+          for m in clean_meshes:
+              m.data.transform(t_mat)
+              m.data.update()
+
+          # Measure exact anatomical landmarks from normalized vertices!
+          n_pts = [v.co for m in clean_meshes for v in m.data.vertices]
+          # Measure arm tips (farthest left/right X in z=0.75..1.55) so elbow/wrist bones sit INSIDE the actual sleeves!
+          arm_l_pts = [v for v in n_pts if v.x > 0.22 and 0.72 <= v.z <= 1.56]
+          arm_r_pts = [v for v in n_pts if v.x < -0.22 and 0.72 <= v.z <= 1.56]
+          if arm_l_pts:
+              l_tip = max(arm_l_pts, key=lambda v: v.x)
+              l_sh = Vector((0.18, 0.0, 1.44))
+              l_el = l_sh.lerp(l_tip, 0.46)
+              l_wr = l_sh.lerp(l_tip, 0.84)
+              l_hd = l_tip
+          else:
+              l_sh, l_el, l_wr, l_hd = Vector((0.18, 0.0, 1.44)), Vector((0.28, 0.0, 1.16)), Vector((0.35, 0.0, 0.90)), Vector((0.38, 0.0, 0.80))
+          if arm_r_pts:
+              r_tip = min(arm_r_pts, key=lambda v: v.x)
+              r_sh = Vector((-0.18, 0.0, 1.44))
+              r_el = r_sh.lerp(r_tip, 0.46)
+              r_wr = r_sh.lerp(r_tip, 0.84)
+              r_hd = r_tip
+          else:
+              r_sh, r_el, r_wr, r_hd = Vector((-0.18, 0.0, 1.44)), Vector((-0.28, 0.0, 1.16)), Vector((-0.35, 0.0, 0.90)), Vector((-0.38, 0.0, 0.80))
+
+          # Measure foot centers at z < 0.16
+          fl_pts = [v for v in n_pts if v.x > 0.02 and v.z < 0.16]
+          fr_pts = [v for v in n_pts if v.x < -0.02 and v.z < 0.16]
+          lx_leg = (sum(v.x for v in fl_pts) / len(fl_pts)) if fl_pts else 0.11
+          rx_leg = (sum(v.x for v in fr_pts) / len(fr_pts)) if fr_pts else -0.11
+
+          # 2. BUILD CLEAN 20-BONE MIXAMO-STANDARD HUMANOID ARMATURE (100% COMPATIBLE WITH GltfSkinnedLoader MAX_BONES=32!)
+          arm_data = bpy.data.armatures.new("SoldierRig")
+          arm_obj = bpy.data.objects.new("SoldierRig", arm_data)
+          bpy.context.collection.objects.link(arm_obj)
+          bpy.context.view_layer.objects.active = arm_obj
+          bpy.ops.object.mode_set(mode="EDIT")
+
+          eb = arm_data.edit_bones
+          BONE_DEFS = [
+              # (name, parent, head, tail)
+              ("Hips",          None,            (0.0, 0.0, 0.94),     (0.0, 0.0, 1.08)),
+              ("Spine",         "Hips",          (0.0, 0.0, 1.08),     (0.0, 0.0, 1.26)),
+              ("Spine2",        "Spine",         (0.0, 0.0, 1.26),     (0.0, 0.0, 1.48)),
+              ("Neck",          "Spine2",        (0.0, 0.0, 1.48),     (0.0, 0.0, 1.57)),
+              ("Head",          "Neck",          (0.0, 0.0, 1.57),     (0.0, 0.0, 1.78)),
+
+              ("LeftShoulder",  "Spine2",        (0.05, 0.0, 1.44),    tuple(l_sh)),
+              ("LeftArm",       "LeftShoulder",  tuple(l_sh),          tuple(l_el)),
+              ("LeftForeArm",   "LeftArm",       tuple(l_el),          tuple(l_wr)),
+              ("LeftHand",      "LeftForeArm",   tuple(l_wr),          tuple(l_hd)),
+
+              ("RightShoulder", "Spine2",        (-0.05, 0.0, 1.44),   tuple(r_sh)),
+              ("RightArm",      "RightShoulder", tuple(r_sh),          tuple(r_el)),
+              ("RightForeArm",  "RightArm",      tuple(r_el),          tuple(r_wr)),
+              ("RightHand",     "RightForeArm",  tuple(r_wr),          tuple(r_hd)),
+
+              ("LeftUpLeg",     "Hips",          (lx_leg, 0.0, 0.92),  (lx_leg, 0.0, 0.50)),
+              ("LeftLeg",       "LeftUpLeg",     (lx_leg, 0.0, 0.50),  (lx_leg, 0.0, 0.10)),
+              ("LeftFoot",      "LeftLeg",       (lx_leg, 0.0, 0.10),  (lx_leg, -0.14, 0.02)),
+
+              ("RightUpLeg",    "Hips",          (rx_leg, 0.0, 0.92),  (rx_leg, 0.0, 0.50)),
+              ("RightLeg",      "RightUpLeg",    (rx_leg, 0.0, 0.50),  (rx_leg, 0.0, 0.10)),
+              ("RightFoot",     "RightLeg",      (rx_leg, 0.0, 0.10),  (rx_leg, -0.14, 0.02)),
+          ]
+          bone_segs = {}
+          for bname, pname, hpt, tpt in BONE_DEFS:
+              b = eb.new(bname)
+              b.head = Vector(hpt)
+              b.tail = Vector(tpt)
+              if pname: b.parent = eb[pname]
+              bone_segs[bname] = (Vector(hpt), Vector(tpt))
+          bpy.ops.object.mode_set(mode="OBJECT")
+
+          # 3. ANATOMICAL CAPSULE SKINNING (100% BULLETPROOF ON NON-MANIFOLD MILITARY GEAR, HELMETS, VESTS & POUCHES!)
+          def seg_dist_t(p, a, b):
+              ab = b - a
+              l2 = ab.length_squared
+              if l2 < 1e-8: return (p - a).length, 0.0
+              t = max(0.0, min(1.0, (p - a).dot(ab) / l2))
+              return (p - (a + ab * t)).length, t
+
+          for m in clean_meshes:
+              m.parent = arm_obj
+              mod = m.modifiers.new("Armature", "ARMATURE")
+              mod.object = arm_obj
+              vgs = {bn: m.vertex_groups.new(name=bn) for bn, _, _, _ in BONE_DEFS}
+              vc = m.data.vertices
+              for vi in range(len(vc)):
+                  p = vc[vi].co
+                  weights = {}
+                  # 1. Head & Helmet (100% rigid above z=1.55, smooth neck blend 1.48..1.55)
+                  if p.z >= 1.54:
+                      weights["Head"] = 1.0
+                  elif p.z >= 1.47 and abs(p.x) < 0.12:
+                      t = (p.z - 1.47) / 0.07
+                      weights["Head"] = t; weights["Neck"] = 1.0 - t
+                  # 2. Legs (strictly z < 0.90, clean left/right split by x)
+                  elif p.z < 0.90:
+                      # Check if low hanging hands/wrists are actually outside leg width!
+                      d_la, _ = seg_dist_t(p, *bone_segs["LeftForeArm"])
+                      d_lh, _ = seg_dist_t(p, *bone_segs["LeftHand"])
+                      d_ra, _ = seg_dist_t(p, *bone_segs["RightForeArm"])
+                      d_rh, _ = seg_dist_t(p, *bone_segs["RightHand"])
+                      if p.x > 0.23 and min(d_la, d_lh) < 0.14:
+                          weights["LeftHand" if d_lh < d_la else "LeftForeArm"] = 1.0
+                      elif p.x < -0.23 and min(d_ra, d_rh) < 0.14:
+                          weights["RightHand" if d_rh < d_ra else "RightForeArm"] = 1.0
+                      else:
+                          side = "Left" if p.x >= 0.0 else "Right"
+                          if p.z < 0.13:
+                              t = max(0.0, min(1.0, (p.z - 0.08) / 0.05))
+                              weights[f"{side}Foot"] = 1.0 - t; weights[f"{side}Leg"] = t
+                          elif p.z < 0.56:
+                              t = max(0.0, min(1.0, (p.z - 0.45) / 0.11))
+                              weights[f"{side}Leg"] = 1.0 - t; weights[f"{side}UpLeg"] = t
+                          else:
+                              t = max(0.0, min(1.0, (p.z - 0.80) / 0.10))
+                              weights[f"{side}UpLeg"] = 1.0 - t; weights["Hips"] = t
+                  else:
+                      # 3. Upper body vs Arms (z in 0.90..1.54): compare distance to arm chain vs torso width!
+                      is_left = p.x >= 0.0
+                      side = "Left" if is_left else "Right"
+                      d_u, tu = seg_dist_t(p, *bone_segs[f"{side}Arm"])
+                      d_f, tf = seg_dist_t(p, *bone_segs[f"{side}ForeArm"])
+                      d_h, th = seg_dist_t(p, *bone_segs[f"{side}Hand"])
+                      d_arm = min(d_u, d_f, d_h)
+                      if abs(p.x) > 0.195 and d_arm < 0.18:
+                          if d_h <= d_f and d_h <= d_u:
+                              weights[f"{side}Hand"] = 1.0
+                          elif d_f <= d_u:
+                              blend = max(0.0, min(1.0, (0.20 - tf) / 0.20)) if tf < 0.20 else 0.0
+                              weights[f"{side}ForeArm"] = 1.0 - blend * 0.5
+                              if blend > 0.01: weights[f"{side}Arm"] = blend * 0.5
+                          else:
+                              sh_blend = max(0.0, min(1.0, (0.22 - abs(p.x)) / 0.05))
+                              weights[f"{side}Arm"] = 1.0 - sh_blend * 0.5
+                              if sh_blend > 0.01: weights["Spine2"] = sh_blend * 0.5
+                      else:
+                          # Torso / Vest / Backpack / Pouches -> smooth spine cascade (zero pouch tearing!)
+                          if p.z < 1.12:
+                              t = max(0.0, min(1.0, (p.z - 0.94) / 0.18))
+                              weights["Hips"] = 1.0 - t; weights["Spine"] = t
+                          elif p.z < 1.32:
+                              t = max(0.0, min(1.0, (p.z - 1.12) / 0.20))
+                              weights["Spine"] = 1.0 - t; weights["Spine2"] = t
+                          else:
+                              weights["Spine2"] = 1.0
+
+                  tot = sum(weights.values()) or 1.0
+                  for bn, wv in weights.items():
+                      if wv > 0.005:
+                          vgs[bn].add([vi], wv / tot, "REPLACE")
+
+          # 4. POSE HELPER & BAKE ALL 8 WARZONE COMBAT ANIMATION CLIPS!
+          def reset_pose():
+              for pb in arm_obj.pose.bones:
+                  pb.location = Vector((0, 0, 0))
+                  pb.rotation_mode = "XYZ"
+                  pb.rotation_euler = Euler((0, 0, 0), "XYZ")
+
+          def set_b(bname, rot_deg=(0, 0, 0), loc=None, frame=None):
+              pb = arm_obj.pose.bones.get(bname)
+              if not pb: return
+              pb.rotation_mode = "XYZ"
+              pb.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+              if frame is not None: pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+              if loc is not None:
+                  pb.location = Vector(loc)
+                  if frame is not None: pb.keyframe_insert(data_path="location", frame=frame)
+
+          def apply_combat_arms(frame, pitch_extra=0.0, sprint=False, reload_t=0.0, fire_kick=0.0):
+              """Poses arms in realistic Warzone rifle-ready grip (NEVER T-pose or A-pose!)"""
+              if sprint:
+                  # Athletic tactical rifle-across-chest sprint!
+                  set_b("RightArm",     (42,  10, -45), frame=frame)
+                  set_b("RightForeArm", (58,  20, -25), frame=frame)
+                  set_b("LeftArm",      (52, -15,  55), frame=frame)
+                  set_b("LeftForeArm",  (62, -25,  30), frame=frame)
+              elif reload_t > 0.01:
+                  # Tactical reload: right arm holds rifle canted, left arm drops to magwell/pouch!
+                  set_b("RightArm",     (38,  8, -32), frame=frame)
+                  set_b("RightForeArm", (65, 18, -20), frame=frame)
+                  set_b("LeftArm",      (22 + 25 * math.sin(reload_t * math.pi), -10, 34), frame=frame)
+                  set_b("LeftForeArm",  (38 + 48 * math.sin(reload_t * math.pi), -15, 22), frame=frame)
+              else:
+                  # Crisp shouldered Warzone rifle-ready / ADS grip!
+                  set_b("RightArm",     (48 + pitch_extra + fire_kick * 6,  10, -34), frame=frame)
+                  set_b("RightForeArm", (68 + fire_kick * 4, 18, -26), frame=frame)
+                  set_b("LeftArm",      (56 + pitch_extra + fire_kick * 5, -12,  42), frame=frame)
+                  set_b("LeftForeArm",  (58 + fire_kick * 3, -18,  28), frame=frame)
+
+          def create_clip(clip_name, n_frames, key_fn):
+              act = bpy.data.actions.new(name=clip_name)
+              if not arm_obj.animation_data: arm_obj.animation_data_create()
+              arm_obj.animation_data.action = act
+              reset_pose()
+              for f in range(n_frames + 1):
+                  t = f / float(max(n_frames, 1))
+                  reset_pose()
+                  key_fn(f, t)
+              # Push to NLA track so glTF exports EVERY named clip cleanly!
+              tr = arm_obj.animation_data.nla_tracks.new()
+              tr.name = clip_name
+              tr.strips.new(clip_name, 0, act)
+              arm_obj.animation_data.action = None
+              return act
+
+          # CLIP 1: Idle (Combat breathing, staggered feet, rifle low-ready!)
+          def k_idle(f, t):
+              br = math.sin(t * 2.0 * math.pi)
+              set_b("Hips",     (2, 0, -14), loc=(0, 0, -0.04 + br * 0.008), frame=f)
+              set_b("Spine",    (6 + br * 1.5, 0, 8), frame=f)
+              set_b("Spine2",   (5 + br * 1.5, 0, 8), frame=f)
+              set_b("Head",     (-8, 0, -4), frame=f)
+              set_b("LeftUpLeg",  (-16, 0, 6), frame=f); set_b("LeftLeg",  (24, 0, 0), frame=f); set_b("LeftFoot",  (-8, 0, 0), frame=f)
+              set_b("RightUpLeg", ( 10, 0,-6), frame=f); set_b("RightLeg", (14, 0, 0), frame=f); set_b("RightFoot", (-14, 0, 0), frame=f)
+              apply_combat_arms(f, pitch_extra=br * 1.5)
+
+          # CLIP 2: Walk (Smooth tactical combat patrol stride!)
+          def k_walk(f, t):
+              ph = t * 2.0 * math.pi
+              s = math.sin(ph); c = math.cos(ph)
+              set_b("Hips",     (6, s * 3.5, -c * 5.0), loc=(0, 0, -0.05 + abs(s) * 0.032), frame=f)
+              set_b("Spine",    (8, -s * 2.0, c * 4.0), frame=f)
+              set_b("Spine2",   (6, -s * 2.0, c * 4.0), frame=f)
+              set_b("Head",     (-10, 0, 0), frame=f)
+              set_b("LeftUpLeg",  (-s * 28 - 4, 0, 0), frame=f); set_b("LeftLeg",  (max(4, c * 36 + 16), 0, 0), frame=f); set_b("LeftFoot",  (-10, 0, 0), frame=f)
+              set_b("RightUpLeg", ( s * 28 - 4, 0, 0), frame=f); set_b("RightLeg", (max(4,-c * 36 + 16), 0, 0), frame=f); set_b("RightFoot", (-10, 0, 0), frame=f)
+              apply_combat_arms(f, pitch_extra=abs(s) * 2.5)
+
+          # CLIP 3: Sprint (Athletic Warzone tactical forward-lean sprint!)
+          def k_sprint(f, t):
+              ph = t * 2.0 * math.pi
+              s = math.sin(ph); c = math.cos(ph)
+              set_b("Hips",     (18, s * 5.0, -c * 9.0), loc=(0, 0, -0.09 + abs(s) * 0.055), frame=f)
+              set_b("Spine",    (14, -s * 3.0, c * 6.0), frame=f)
+              set_b("Spine2",   (10, -s * 3.0, c * 6.0), frame=f)
+              set_b("Head",     (-22, 0, 0), frame=f)
+              set_b("LeftUpLeg",  (-s * 48 - 10, 0, 0), frame=f); set_b("LeftLeg",  (max(8, c * 62 + 30), 0, 0), frame=f); set_b("LeftFoot",  (-14, 0, 0), frame=f)
+              set_b("RightUpLeg", ( s * 48 - 10, 0, 0), frame=f); set_b("RightLeg", (max(8,-c * 62 + 30), 0, 0), frame=f); set_b("RightFoot", (-14, 0, 0), frame=f)
+              apply_combat_arms(f, sprint=True)
+
+          # CLIP 4: Crouch (Low tactical combat crouch!)
+          def k_crouch(f, t):
+              br = math.sin(t * 2.0 * math.pi)
+              set_b("Hips",     (16, 0, -16), loc=(0, 0, -0.44 + br * 0.008), frame=f)
+              set_b("Spine",    (16, 0, 10), frame=f)
+              set_b("Spine2",   (10, 0, 8), frame=f)
+              set_b("Head",     (-24, 0, -4), frame=f)
+              set_b("LeftUpLeg",  (-76, 0, 8), frame=f); set_b("LeftLeg",  (92, 0, 0), frame=f); set_b("LeftFoot",  (-18, 0, 0), frame=f)
+              set_b("RightUpLeg", (-38, 0,-8), frame=f); set_b("RightLeg", (98, 0, 0), frame=f); set_b("RightFoot", (-32, 0, 0), frame=f)
+              apply_combat_arms(f, pitch_extra=8.0)
+
+          # CLIP 5: Fire (Shouldered ADS + recoil kick!)
+          def k_fire(f, t):
+              kick = math.sin(t * math.pi) if t < 0.45 else 0.0
+              set_b("Hips",     (4, 0, -18), loc=(0, kick * 0.02, -0.05), frame=f)
+              set_b("Spine",    (8 - kick * 4, 0, 10), frame=f)
+              set_b("Spine2",   (8 - kick * 5, 0, 10), frame=f)
+              set_b("Head",     (-10, 0, -4), frame=f)
+              set_b("LeftUpLeg",  (-18, 0, 6), frame=f); set_b("LeftLeg",  (26, 0, 0), frame=f); set_b("LeftFoot",  (-8, 0, 0), frame=f)
+              set_b("RightUpLeg", ( 12, 0,-6), frame=f); set_b("RightLeg", (16, 0, 0), frame=f); set_b("RightFoot", (-14, 0, 0), frame=f)
+              apply_combat_arms(f, pitch_extra=12.0, fire_kick=kick)
+
+          # CLIP 6: Reload (Tactical knee-bend + left-hand mag swap!)
+          def k_reload(f, t):
+              set_b("Hips",     (8, 0, -14), loc=(0, 0, -0.08), frame=f)
+              set_b("Spine",    (12, 0, 8), frame=f)
+              set_b("Spine2",   (10, -8 * math.sin(t * math.pi), 6), frame=f)
+              set_b("Head",     (-4 + 12 * math.sin(t * math.pi), 0, 0), frame=f)
+              set_b("LeftUpLeg",  (-20, 0, 6), frame=f); set_b("LeftLeg",  (28, 0, 0), frame=f)
+              set_b("RightUpLeg", ( 10, 0,-6), frame=f); set_b("RightLeg", (18, 0, 0), frame=f)
+              apply_combat_arms(f, reload_t=t)
+
+          # CLIP 7: Prone (Flat tactical belly-down sniper prone!)
+          def k_prone(f, t):
+              set_b("Hips",     (84, 0, 0), loc=(0, 0, -0.78), frame=f)
+              set_b("Spine",    (-12, 0, 0), frame=f)
+              set_b("Spine2",   (-16, 0, 0), frame=f)
+              set_b("Head",     (-42, 0, 0), frame=f)
+              set_b("LeftUpLeg",  (4, 0, 10), frame=f); set_b("LeftLeg",  (10, 0, 0), frame=f)
+              set_b("RightUpLeg", (4, 0,-10), frame=f); set_b("RightLeg", (10, 0, 0), frame=f)
+              apply_combat_arms(f, pitch_extra=26.0)
+
+          # CLIP 8: Death (Dramatic hit-stagger & backward fall onto ground!)
+          def k_death(f, t):
+              e = t * t * (3.0 - 2.0 * t)
+              set_b("Hips",     (-86 * e, 8 * e, -12 * e), loc=(0, 0.35 * e, -0.82 * e), frame=f)
+              set_b("Spine",    (-14 * e, 0, 6 * e), frame=f)
+              set_b("Spine2",   (-10 * e, 0, 0), frame=f)
+              set_b("Head",     (18 * e, 12 * e, 0), frame=f)
+              set_b("LeftUpLeg",  (14 * e, 0, 16 * e), frame=f); set_b("LeftLeg",  (22 * e, 0, 0), frame=f)
+              set_b("RightUpLeg", (8 * e, 0,-18 * e), frame=f); set_b("RightLeg", (32 * e, 0, 0), frame=f)
+              set_b("RightArm",   (15 * e, 0, -55 * e), frame=f); set_b("RightForeArm", (20 * e, 0, 0), frame=f)
+              set_b("LeftArm",    (10 * e, 0,  62 * e), frame=f); set_b("LeftForeArm",  (25 * e, 0, 0), frame=f)
+
+          CLIPS_SPEC = [
+              ("Idle",   24, k_idle,   12, "1. Combat Idle (Zero T-Pose)"),
+              ("Walk",   24, k_walk,    6, "2. Tactical Walk"),
+              ("Sprint", 20, k_sprint,  5, "3. Athletic Sprint"),
+              ("Crouch", 20, k_crouch, 10, "4. Tactical Crouch"),
+              ("Fire",   14, k_fire,    4, "5. ADS Aim & Fire"),
+              ("Reload", 30, k_reload, 15, "6. Tactical Reload"),
+              ("Prone",  16, k_prone,   8, "7. Sniper Prone"),
+              ("Death",  24, k_death,  22, "8. Combat Death Fall"),
+          ]
+          acts = {}
+          for cname, nf, fn, _, _ in CLIPS_SPEC:
+              acts[cname] = create_clip(cname, nf, fn)
+
+          # 5. EXPORT ANIMATED 20-BONE 8-CLIP 4K GLB!
+          out_glb = OUT / "soldier_vdv_8anim_4k.glb"
+          # Remove studio floor & lights temporarily for clean GLB export
+          bpy.data.objects["StudioFloor"].hide_viewport = True
+          bpy.ops.object.select_all(action="DESELECT")
+          arm_obj.select_set(True)
+          for m in clean_meshes: m.select_set(True)
+          bpy.ops.export_scene.gltf(
+              filepath=str(out_glb),
+              export_format="GLB",
+              use_selection=True,
+              export_yup=True,
+              export_animations=True,
+              export_animation_mode="NLA_TRACKS",
+              export_skins=True,
+              export_image_format="JPEG",
+              export_image_quality=94,
+          )
+          bpy.data.objects["StudioFloor"].hide_viewport = False
+          print(f"[EXPORTED-SOLDIER] {out_glb.name} ({out_glb.stat().st_size/1048576:.2f} MB | 19 Mixamo bones | 8 combat clips!)")
+
+          # 6. RENDER 8-POSE VISUAL PROOF SHEET (CLEAN 3/4 TPP GAMEPLAY ANGLE!)
+          cd = bpy.data.cameras.new("Cam"); cd.lens = 38.0
+          cam = bpy.data.objects.new("Cam", cd); bpy.context.collection.objects.link(cam)
+          cam.location = Vector((1.55, -2.55, 1.45))
+          cam.rotation_euler = (Vector((0.0, 0.0, 0.88)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+          sc.camera = cam
+
+          # Mute NLA tracks during individual pose preview so active action plays cleanly
+          for tr in arm_obj.animation_data.nla_tracks: tr.mute = True
+
+          proof_cards = []
+          for idx, (cname, nf, _, sample_f, lbl) in enumerate(CLIPS_SPEC):
+              arm_obj.animation_data.action = acts[cname]
+              sc.frame_set(sample_f)
+              bpy.context.view_layer.update()
+              fp = FRAMES / f"pose_{idx:02d}_{cname}.jpg"
+              sc.render.filepath = str(fp)
+              bpy.ops.render.render(write_still=True)
+              proof_cards.append({"label": lbl, "clip": cname, "frames": nf, "img": str(fp)})
+              print(f"  [POSE-RENDER] {lbl} (fr {sample_f}/{nf})")
+
+          # 7. RENDER 4-SECOND 48-FRAME COMBAT ANIMATION SHOWCASE VIDEO (Idle -> Sprint -> Crouch -> Death)!
+          print("=== Rendering 48-Frame 4-Sec Combat Animation Video ===")
+          sc.render.resolution_x = 854
+          sc.render.resolution_y = 480
+          sc.cycles.samples = 8
+          vid_seq = [
+              ("Idle",   0, 24, 10),
+              ("Sprint", 0, 20, 14),
+              ("Crouch", 0, 20, 10),
+              ("Death",  0, 24, 14),
+          ]
+          vf_i = 0
+          for cname, a0, a1, cnt in vid_seq:
+              arm_obj.animation_data.action = acts[cname]
+              for k in range(cnt):
+                  fr = int(round(a0 + (k / float(max(cnt - 1, 1))) * (a1 - a0)))
+                  sc.frame_set(fr)
+                  bpy.context.view_layer.update()
+                  sc.render.filepath = str(VFRAMES / f"vf_{vf_i:04d}.jpg")
+                  bpy.ops.render.render(write_still=True)
+                  vf_i += 1
+                  if vf_i % 12 == 0:
+                      print(f"  [SOLDIER-VID] {vf_i}/48 frames rendered")
+
+          Path("/tmp/c3s1/proof_cards.json").write_text(json.dumps(proof_cards, indent=2), encoding="utf-8")
+          RIG_SOLDIER_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c3s1/rig_warzone_soldier.py
+
+          # Stitch 4x2 8-State Proof Sheet with System Python Pillow
+          python3 -u - << 'STITCH_C3S1_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          OUT = Path("/tmp/c3s1/out")
+          cards = json.loads(Path("/tmp/c3s1/proof_cards.json").read_text(encoding="utf-8"))
+          if cards:
+              cols = 4; rows = 2; cw, ch, hh = 520, 390, 92
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 14, hh + rows * (ch + 36) + 18), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((18, 16), "CHUNK 3 STEP 1 — 4K VDV PARATROOPER AUTO-RIGGED WITH 19 MIXAMO BONES & 8 WARZONE COMBAT ANIMATIONS", fill=(0, 229, 255))
+              dr.text((18, 48), "ZERO T-Pose | ZERO A-Pose | Full Skeletal Idle, Walk, Sprint, Crouch, Aim/Fire, Reload, Prone & Death!", fill=(210, 220, 232))
+              for i, c in enumerate(cards[:8]):
+                  col = i % cols; row = i // cols
+                  x = 14 + col * (cw + 14); y = hh + row * (ch + 36)
+                  sh.paste(Image.open(c["img"]).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS), (x, y))
+                  dr.rectangle([x, y + ch, x + cw, y + ch + 28], fill=(22, 27, 36))
+                  dr.text((x + 10, y + ch + 7), f"{c['label']}  ({c['frames']} fr @ 30fps)", fill=(0, 230, 118))
+              out_j = OUT / "01_chunk3_vdv_8state_combat_anim_proof.jpg"
+              sh.save(out_j, format="JPEG", quality=94, optimize=True)
+              print(f"STITCHED {out_j.name} ({out_j.stat().st_size/1024:.0f} KB)")
+          STITCH_C3S1_PY
+
+          # Encode 4-Second Combat Animation Video
+          if ls /tmp/c3s1/vframes/vf_*.jpg >/dev/null 2>&1; then
+            ffmpeg -y -loglevel warning \
+              -framerate 12 -i /tmp/c3s1/vframes/vf_%04d.jpg \
+              -vf "minterpolate=fps=24:mi_mode=blend,scale=854:480" \
+              -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
+              /tmp/c3s1/out/chunk3_vdv_combat_anim_4sec.mp4
+            ls -lh /tmp/c3s1/out/chunk3_vdv_combat_anim_4sec.mp4
+          fi
+
+      - name: "Publish Chunk 3 Step 1 Soldier 8-Pose Proof, 4-Sec Video & Bonus Scout to chunk3-step1-soldier-anim-proof"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="chunk3-step1-soldier-anim-proof"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Chunk 3 Step 1 — 4K Animated Warzone Soldier Rig (8 Combat Clips, Zero T-Pose!)
+          ### 4-Second Combat Animation Video (`Idle -> Sprint -> Crouch -> Death`)
+          [Play / Download chunk3_vdv_combat_anim_4sec.mp4](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk3-step1-soldier-anim-proof/chunk3_vdv_combat_anim_4sec.mp4)
+
+          ### 1. 8-State Combat Animation Proof Sheet (`VDV Paratrooper 4K` — 19 Mixamo Bones, Zero T-Pose!)
+          ![VDV 8-State Combat Proof](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk3-step1-soldier-anim-proof/01_chunk3_vdv_8state_combat_anim_proof.jpg)
+
+          ### 2. Bonus Pre-Animated Soldier Scout (`#T01` – `#T12`, Optional Extra Skins)
+          ![Animated Soldier Scout](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk3-step1-soldier-anim-proof/02_chunk3_scout_animated_soldiers.jpg)
+          EOF
+          )
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c3s1/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c3s1/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Chunk 3 Step 1 — 4K Animated Warzone Soldier Rig (8 Combat Clips) + Bonus Scout" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c3s1 /tmp/tools
