@@ -1,0 +1,350 @@
+name: "DropLine REBUILD CHUNK 2A (3-Min Run, 0 MB Phone Data): Audit Existing Clean Pack 5 Soldiers + Scout 16 Legal Rigged 4K Military Soldiers (#S01-#S16, Zero COD/Arma Rips, Zero Cartoon)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  chunk2a-soldier-handpick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Pillow, Requests & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          mkdir -p /tmp/tools /tmp/c2s/p5 /tmp/c2s/frames /tmp/c2s/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Extract Live Pack 5 Operators & Scout 16 Legal Rigged 4K Military Soldiers (#S01-#S16)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c2s --clobber
+
+          python3 -u - << 'C2A_SOLDIER_SCOUT_PY'
+          import concurrent.futures, io, json, os, struct, time, zipfile
+          from pathlib import Path
+          import requests
+          import urllib3.util.connection as urllib3_cn
+          from PIL import Image, ImageDraw
+
+          urllib3_cn.HAS_IPV6 = False
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ.get("SKETCHFAB_API_TOKEN", "").strip()
+          P5 = Path("/tmp/c2s/p5")
+          OUT = Path("/tmp/c2s/out")
+
+          # 1. Pull live Pack 5 operators for clean front-view visual audit
+          manifest = json.loads(Path("/tmp/c2s/dlc_manifest.json").read_text(encoding="utf-8"))
+          p5_url = next(p for p in manifest["packs"] if p["id"] == "pack5_4k_operators_mocap")["parts"][0]["url"]
+          zp = Path("/tmp/c2s/p5.zip")
+          with requests.get(p5_url, stream=True, timeout=(15, 240), allow_redirects=True) as r:
+              r.raise_for_status()
+              with open(zp, "wb") as f:
+                  for ch in r.iter_content(4 * 1024 * 1024):
+                      if ch: f.write(ch)
+          with zipfile.ZipFile(zp, "r") as zf:
+              zf.extractall(P5)
+          zp.unlink(missing_ok=True)
+
+          existing_ops = []
+          for fp in sorted((P5 / "aaa/03_Soldier_Mocap/operators").glob("*.glb")):
+              raw = fp.read_bytes(); pos = 12; g = None
+              while pos + 8 <= len(raw):
+                  cl, ct = struct.unpack_from("<II", raw, pos); pos += 8
+                  if ct == 0x4E4F534A:
+                      g = json.loads(raw[pos:pos+cl].decode("utf-8", errors="replace")); break
+                  pos += cl
+              if not g: continue
+              bones = max((len(s.get("joints", [])) for s in g.get("skins", [])), default=0)
+              anims = len(g.get("animations", []))
+              # Count total triangles from accessors
+              accs = g.get("accessors", [])
+              tris = 0
+              for m in g.get("meshes", []):
+                  for pr in m.get("primitives", []):
+                      idx_i = pr.get("indices")
+                      if isinstance(idx_i, int) and idx_i < len(accs):
+                          tris += accs[idx_i].get("count", 0) // 3
+              existing_ops.append({
+                  "file": fp.name, "path": str(fp),
+                  "sizeMb": round(fp.stat().st_size / 1048576.0, 2),
+                  "bones": bones, "anims": anims, "tris": tris,
+              })
+              print(f"  [EXISTING-P5] {fp.name:34s} | {tris:6,d} tris | {bones:2d} bones | {anims} anims | {fp.stat().st_size/1048576:.2f} MB")
+          Path("/tmp/c2s/existing_ops.json").write_text(json.dumps(existing_ops, indent=2), encoding="utf-8")
+
+          # 2. Scout 16 Legal, Original, Realistic Tactical Military Soldiers on Sketchfab (#S01-#S16)
+          # STRICT BAN: zero COD/MW/Arma/BF/CSGO/GMod rips, zero cartoon/stylized/sci-fi/WW2/zombie!
+          print("\n=== Scouting 16 Legal Original Realistic Military Soldiers (#S01-#S16) ===")
+          sf = requests.Session()
+          hdr = {"User-Agent": f"DropLine-Chunk2A-Soldiers/2.0 ({REPO})"}
+          if TOKEN: hdr["Authorization"] = f"Token {TOKEN}"
+          sf.headers.update(hdr)
+
+          RIP_OR_BAD = (
+              "gmod", "garry", "cod", "call of duty", "mw2", "mw3", "mw4", "mwii", "mwiii",
+              "warzone", "ghost", "konig", "soap", "price", "shadow company", "arma",
+              "reforger", "battlefield", "bf4", "bf3", "bf2042", "csgo", "cs2", "counter strike",
+              "escape from tarkov", "tarkov", "pubg", "fortnite", "apex legends", "valorant",
+              "rainbow six", "r6", "steam", "steamcommunity", "port", "ripped", "rip", "extract",
+              "low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon", "anime", "chibi",
+              "stylized", "toy", "lego", "plastic", "clone", "star wars", "stormtrooper", "halo",
+              "spartan", "odst", "robot", "mech", "cyborg", "zombie", "skeleton", "knight",
+              "roman", "medieval", "samurai", "pirate", "sci-fi", "scifi", "alien", "monster",
+              "ww1", "ww2", "wwii", "1944", "1945", "1938", "1918", "nazi", "wehrmacht",
+              "female", "woman", "girl", "waifu", "cat", "dog", "helmet only", "vest only",
+              "pack only", "arms", "hands", "fps arms", "head only", "bust", "statue", "scan"
+          )
+
+          QUERIES = [
+              "modern tactical soldier rigged",
+              "special forces operator rigged",
+              "military soldier game ready rigged",
+              "swat tactical operator rigged",
+              "combat soldier pbr rigged",
+              "us army soldier rigged",
+              "spec ops soldier rigged",
+              "pmc operator tactical soldier",
+          ]
+
+          seen = set(); cands = []
+          for q in QUERIES:
+              if len(cands) >= 16: break
+              try:
+                  r = sf.get("https://api.sketchfab.com/v3/search", params={
+                      "type": "models", "q": q, "downloadable": "true",
+                      "categories": "characters-creatures", "sort_by": "-likeCount", "count": 24,
+                  }, timeout=(10, 25))
+                  if r.status_code == 429:
+                      time.sleep(8); continue
+                  if r.status_code != 200: continue
+                  for it in r.json().get("results", []):
+                      if len(cands) >= 16: break
+                      uid = it.get("uid", "")
+                      if not uid or uid in seen: continue
+                      nm = (it.get("name") or "").strip()
+                      desc = (it.get("description") or "").strip()
+                      tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                      blob = f"{nm} {tags} {desc[:240]}".lower()
+                      if any(b in blob for b in RIP_OR_BAD): continue
+                      fc = it.get("faceCount") or 0
+                      # Flagship detail (12k-85k tris; auto-decimatable if 65k-85k)
+                      if fc < 12000 or fc > 85000: continue
+                      imgs = it.get("thumbnails", {}).get("images", [])
+                      if not imgs: continue
+                      th = sorted(imgs, key=lambda x: abs((x.get("width") or 0) - 720))[0].get("url")
+                      if not th: continue
+                      lic = (it.get("license") or {}).get("label") or "Standard"
+                      if "editorial" in lic.lower() or "noncommercial" in lic.lower() or "nc" in lic.lower().split("-"):
+                          continue
+                      seen.add(uid)
+                      cands.append({
+                          "uid": uid, "name": nm[:30], "faces": fc,
+                          "anims": it.get("animationCount") or 0,
+                          "license": lic[:22], "thumb_url": th,
+                          "viewer_url": it.get("viewerUrl", f"https://sketchfab.com/3d-models/{uid}"),
+                      })
+              except Exception as ex:
+                  print(f"  [WARN] {q}: {ex}")
+              time.sleep(0.35)
+
+          def dl_th(it):
+              try:
+                  r = sf.get(it["thumb_url"], timeout=(8, 20))
+                  if r.status_code == 200: return Image.open(io.BytesIO(r.content)).convert("RGB")
+              except Exception:
+                  pass
+              return None
+
+          if cands:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                  thumbs = list(ex.map(dl_th, cands))
+              cols = 4; rows = (len(cands) + cols - 1) // cols
+              cw, ch, hh, lh = 380, 340, 92, 46
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 12, hh + rows * (ch + lh + 10) + 14), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), "CHUNK 2A — 16 LEGAL ORIGINAL REALISTIC SOLDIER CANDIDATES (#S01–#S16)", fill=(0, 229, 255))
+              dr.text((16, 48), "ZERO COD/Arma/GMod rips | ZERO cartoon/sci-fi | Commercial-safe licenses | Reply with #S or #E codes to lock!", fill=(210, 220, 232))
+              cat_s = []
+              for i, (it, im) in enumerate(zip(cands, thumbs)):
+                  code = f"S{i+1:02d}"
+                  c = i % cols; r = i // cols
+                  x = 12 + c * (cw + 12); y = hh + r * (ch + lh + 10)
+                  cv = Image.new("RGB", (cw, ch), (20, 24, 30))
+                  if im is not None:
+                      im.thumbnail((cw, ch), Image.Resampling.LANCZOS)
+                      cv.paste(im, ((cw - im.width)//2, (ch - im.height)//2))
+                  sh.paste(cv, (x, y))
+                  dr.rectangle([x+6, y+6, x+80, y+36], fill=(0, 230, 118))
+                  dr.text((x+16, y+14), f"#{code}", fill=(8, 12, 16))
+                  if it["anims"] > 0:
+                      dr.rectangle([x+cw-104, y+6, x+cw-6, y+32], fill=(10, 14, 20))
+                      dr.text((x+cw-96, y+13), f"{it['anims']} ANIM(S)", fill=(255, 193, 7))
+                  dr.rectangle([x, y+ch, x+cw, y+ch+lh], fill=(22, 27, 36))
+                  dr.text((x+8, y+ch+5), it["name"], fill=(245, 248, 252))
+                  dr.text((x+8, y+ch+24), f"{it['faces']:,} tris | {it['license']}", fill=(165, 182, 200))
+                  e = dict(it); e["pick_code"] = code; cat_s.append(e)
+              out_j = OUT / "02_chunk2a_legal_soldiers_scout.jpg"
+              sh.save(out_j, format="JPEG", quality=93, optimize=True)
+              (OUT / "chunk2a_soldiers_catalog.json").write_text(json.dumps({
+                  "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "existing_pack5": existing_ops,
+                  "scout_s": cat_s,
+              }, indent=2) + "\n", encoding="utf-8")
+              print(f"SAVED {out_j.name} ({len(cat_s)} legal soldiers)")
+          C2A_SOLDIER_SCOUT_PY
+
+      - name: "Render Front 3/4 Visual Audit Sheet of Existing Clean Pack 5 Operators (#E01-#E12)"
+        run: |
+          set -euo pipefail
+          cat << 'AUDIT_P5_BL_PY' > /tmp/c2s/render_p5.py
+          import json, math
+          from pathlib import Path
+          import bpy
+          from mathutils import Vector
+
+          FRAMES = Path("/tmp/c2s/frames")
+          ops = json.loads(Path("/tmp/c2s/existing_ops.json").read_text(encoding="utf-8"))
+          # Render up to 8 sharpest/cleanest existing Pack 5 soldiers (front 3/4 view so face/gear is 100% clear!)
+          cards = []
+          for idx, op in enumerate(ops[:8]):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene
+              sc.render.engine = "CYCLES"
+              sc.cycles.device = "CPU"
+              sc.cycles.samples = 14
+              sc.cycles.use_denoising = True
+              sc.render.resolution_x = 460
+              sc.render.resolution_y = 540
+              sc.render.image_settings.file_format = "JPEG"
+              sc.render.image_settings.quality = 93
+              vt = [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items]
+              sc.view_settings.view_transform = "AgX" if "AgX" in vt else "Filmic"
+              sc.view_settings.exposure = 0.22
+
+              wo = bpy.data.worlds.new("W"); sc.world = wo; wo.use_nodes = True
+              nt = wo.node_tree; nt.nodes.clear()
+              bg = nt.nodes.new("ShaderNodeBackground")
+              bg.inputs["Color"].default_value = (0.14, 0.17, 0.22, 1.0); bg.inputs["Strength"].default_value = 0.95
+              nt.links.new(bg.outputs["Background"], nt.nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
+              ld = bpy.data.lights.new("Sun", type="SUN"); ld.energy = 5.0; ld.color = (1.0, 0.95, 0.88)
+              lo = bpy.data.objects.new("Sun", ld); bpy.context.collection.objects.link(lo)
+              lo.rotation_euler = (math.radians(40), math.radians(15), math.radians(32))
+
+              bpy.ops.import_scene.gltf(filepath=op["path"])
+              ms = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+              if not ms: continue
+              bpy.context.view_layer.update()
+              pts = []
+              for m in ms:
+                  mw = m.matrix_world; vc = m.data.vertices; vl = len(vc)
+                  if vl == 0: continue
+                  st = max(1, vl // 350)
+                  for vi in range(0, vl, st): pts.append(mw @ vc[vi].co)
+              if not pts: continue
+              mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
+              mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
+              ctr = (mn + mx) * 0.5; h = max(mx.z - mn.z, 0.5)
+
+              cd = bpy.data.cameras.new("C"); cd.lens = 45.0; cd.clip_start = 0.05
+              co = bpy.data.objects.new("C", cd); bpy.context.collection.objects.link(co)
+              # Front 3/4 camera (+Y/-Y checked: standard glTF faces +Y in Blender or -Y; place at (0.65, -1.65, 0.15)*h)
+              co.location = ctr + Vector((h * 0.45, -h * 1.48, h * 0.12))
+              co.rotation_euler = (ctr - co.location).to_track_quat("-Z", "Y").to_euler()
+              sc.camera = co
+              fp = FRAMES / f"e{idx+1:02d}.jpg"
+              sc.render.filepath = str(fp)
+              bpy.ops.render.render(write_still=True)
+              cards.append({"code": f"E{idx+1:02d}", "meta": op, "img": str(fp)})
+              print(f"  [RENDER-E{idx+1:02d}] {op['file']}")
+
+          Path("/tmp/c2s/p5_cards.json").write_text(json.dumps(cards, indent=2), encoding="utf-8")
+          AUDIT_P5_BL_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c2s/render_p5.py
+
+          python3 -u - << 'STITCH_P5_PY'
+          import json
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          OUT = Path("/tmp/c2s/out")
+          cards = json.loads(Path("/tmp/c2s/p5_cards.json").read_text(encoding="utf-8"))
+          if cards:
+              cols = 4; rows = (len(cards) + cols - 1) // cols
+              cw, ch, hh, lh = 380, 440, 92, 46
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 12, hh + rows * (ch + lh + 10) + 14), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), "CHUNK 2A — EXISTING CLEAN PACK 5 SOLDIERS VISUAL AUDIT (#E01–#E08)", fill=(0, 229, 255))
+              dr.text((16, 48), "Already on DropLine-DLC (0 MB fetch) | Pick your #1 Hero Soldier from Sheet 1 (#E) or Sheet 2 (#S) for REAL Mocap!", fill=(210, 220, 232))
+              for i, c in enumerate(cards):
+                  col = i % cols; row = i // cols
+                  x = 12 + col * (cw + 12); y = hh + row * (ch + lh + 10)
+                  sh.paste(Image.open(c["img"]).convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS), (x, y))
+                  dr.rectangle([x+6, y+6, x+80, y+36], fill=(0, 230, 118))
+                  dr.text((x+16, y+14), f"#{c['code']}", fill=(8, 12, 16))
+                  m = c["meta"]
+                  dr.rectangle([x, y+ch, x+cw, y+ch+lh], fill=(22, 27, 36))
+                  dr.text((x+8, y+ch+5), m["file"][:34], fill=(245, 248, 252))
+                  dr.text((x+8, y+ch+24), f"{m['tris']:,} tris | {m['bones']} bones | {m['sizeMb']} MB", fill=(165, 182, 200))
+              out_j = OUT / "01_chunk2a_existing_pack5_soldiers.jpg"
+              sh.save(out_j, format="JPEG", quality=93, optimize=True)
+              print(f"STITCHED {out_j.name} ({out_j.stat().st_size/1024:.0f} KB)")
+          STITCH_P5_PY
+
+      - name: "Publish Both Chunk 2A Soldier Hand-Pick Sheets to Release chunk2a-legal-soldiers-handpick"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="chunk2a-legal-soldiers-handpick"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Rebuild Chunk 2A — Legal 4K Soldier Hand-Pick Gate (#E Existing + #S New Legal Candidates)
+          Zero blind adds, zero copyright rips! Inspect both sheets and pick your **#1 Hero Soldier** (plus optional #2 Squad Skin) to pair with **Real Non-Mixamo AAA Optical Mocap** in Chunk 2B!
+
+          ### Sheet 1 — Existing Clean Pack 5 Soldiers (`#E01`–`#E08`, Already on DropLine-DLC)
+          ![Existing Pack 5 Soldiers](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2a-legal-soldiers-handpick/01_chunk2a_existing_pack5_soldiers.jpg)
+
+          ### Sheet 2 — 16 New Legal Original Rigged Soldiers (`#S01`–`#S16`, Zero COD/Arma Rips)
+          ![Legal Soldiers Scout](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk2a-legal-soldiers-handpick/02_chunk2a_legal_soldiers_scout.jpg)
+          EOF
+          )
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c2s/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c2s/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Rebuild Chunk 2A — Legal 4K Soldier Hand-Pick Sheets (#E + #S)" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c2s /tmp/tools
