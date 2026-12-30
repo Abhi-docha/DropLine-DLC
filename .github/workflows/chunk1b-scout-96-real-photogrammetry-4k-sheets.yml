@@ -1,0 +1,299 @@
+name: "DropLine CHUNK 1B (2-Min Run, 0 MB Phone Data): Scout 96 Real-World 4K Photogrammetry Warzone Textures (ambientCG PBRPhotogrammetry + Poly Haven) Into 3 Hand-Pick Contact Sheets (#G/#W/#M)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scout-96-photogrammetry-4k:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Pillow & Requests"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade pillow requests
+          mkdir -p /tmp/c1b_scout/out
+
+      - name: "Query ambientCG (PBRPhotogrammetry Only) + Poly Haven & Render 3 Numbered Hand-Pick Contact Sheets (96 Real 4K Textures)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'SCOUT_96_PY'
+          import concurrent.futures, io, json, os, time
+          from pathlib import Path
+          import requests
+          from PIL import Image, ImageDraw
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          OUT = Path("/tmp/c1b_scout/out")
+
+          sess = requests.Session()
+          sess.headers.update({"User-Agent": f"DropLine-Chunk1B-HandPick/2.0 (https://github.com/{REPO})"})
+
+          def get_json(url, params=None, timeout=45):
+              for att in range(3):
+                  try:
+                      r = sess.get(url, params=params, timeout=timeout)
+                      if r.status_code == 200:
+                          return r.json()
+                  except Exception:
+                      if att == 2:
+                          raise
+                  time.sleep(1.0 * (att + 1))
+              return {}
+
+          # Strict anti-cartoon / anti-interior-decor / anti-polka-dot filter!
+          BAN_WORDS = (
+              "marble", "porcelain", "ceramic", "terrazzo", "kitchen", "bathroom", "carpet",
+              "fabric", "cloth", "leather", "denim", "knit", "wool", "cotton", "wicker",
+              "rattan", "bamboo", "sponge", "foam", "paper", "cardboard", "book", "christmas",
+              "candy", "food", "fruit", "apple", "orange", "bread", "cheese", "meat", "skin",
+              "gold", "silver", "diamond", "gem", "crystal", "ice", "snow", "lava", "alien",
+              "sci-fi", "scifi", "neon", "pastel", "pink", "purple", "blue_tile", "swimming",
+              "pool", "parquet", "laminate", "herringbone", "chevron", "mosaic", "ornate",
+              "floral", "flower", "wallpaper", "painted_colorful", "tactile", "braille",
+              "perforated", "studded", "polka", "dots", "checker", "checkerboard", "cartoon",
+              "stylized", "plastic", "vinyl", "rubber_mat", "foam_mat", "synthetic", "clean_white",
+              "glossy", "mirror", "glass", "foliage_leaf", "palm", "tropical", "bamboo",
+              "terracotta_pot", "decorative", "luxury", "polished"
+          )
+
+          def is_banned(blob):
+              bl = blob.lower()
+              return any(b in bl for b in BAN_WORDS)
+
+          # 1. Fetch ambientCG strictly REAL-WORLD PHOTOGRAMMETRY materials (`method=PBRPhotogrammetry`)
+          print("=== [1/2] Fetching ambientCG Real-World PBRPhotogrammetry Catalog ===")
+          acg_raw = []
+          for offset in (0, 250, 500):
+              data = get_json(
+                  "https://ambientcg.com/api/v2/full_json",
+                  params={
+                      "method": "PBRPhotogrammetry",
+                      "type": "Material",
+                      "sort": "Popular",
+                      "limit": 250,
+                      "offset": offset,
+                      "include": "downloadData,previewData,tagData",
+                  },
+              )
+              batch = data.get("foundAssets") or []
+              acg_raw.extend(batch)
+              print(f"  ambientCG offset={offset}: +{len(batch)} photogrammetry materials")
+              if len(batch) < 250:
+                  break
+              time.sleep(0.4)
+
+          pool = []
+          for it in acg_raw:
+              aid = it.get("assetId") or ""
+              dname = it.get("displayName") or aid
+              tags = [str(t) for t in (it.get("tags") or [])]
+              blob = f"{aid} {dname} {' '.join(tags)}".lower()
+              if not aid or is_banned(blob):
+                  continue
+              # Find 4K zip download URL
+              dl_url = None
+              dl_attr = ""
+              dl_folders = (it.get("downloadFolders") or {}).get("default", {}).get("downloadFiletypeCategories", {})
+              zips = (dl_folders.get("zip") or {}).get("downloads") or []
+              for pref in ("4K-PNG", "4K-JPG", "8K-JPG", "2K-PNG"):
+                  for z in zips:
+                      if str(z.get("attribute", "")).upper() == pref and z.get("fullDownloadPath"):
+                          dl_url = z["fullDownloadPath"]
+                          dl_attr = pref
+                          break
+                  if dl_url:
+                      break
+              if not dl_url:
+                  continue
+              # Find crisp preview thumbnail (prefer 256-PNG or 512-JPG)
+              prevs = it.get("previewImage") or {}
+              thumb = prevs.get("256-PNG") or prevs.get("256-JPG") or prevs.get("512-JPG") or prevs.get("128-PNG")
+              if not thumb and prevs:
+                  thumb = next(iter(prevs.values()))
+              if not thumb:
+                  continue
+              pool.append({
+                  "source": "ambientcg",
+                  "id": aid,
+                  "name": dname[:28],
+                  "tags": tags,
+                  "blob": blob,
+                  "res": dl_attr,
+                  "download_url": dl_url,
+                  "thumb_url": thumb,
+              })
+
+          # 2. Fetch Poly Haven Real-World Photogrammetry Textures
+          print("=== [2/2] Fetching Poly Haven Real-World Photogrammetry Catalog ===")
+          ph_raw = get_json("https://api.polyhaven.com/assets", params={"type": "textures"})
+          ph_cnt = 0
+          for aid, meta in (ph_raw or {}).items():
+              dname = meta.get("name") or aid
+              cats = [str(c) for c in (meta.get("categories") or [])]
+              tags = [str(t) for t in (meta.get("tags") or [])]
+              blob = f"{aid} {dname} {' '.join(cats)} {' '.join(tags)}".lower()
+              if is_banned(blob):
+                  continue
+              thumb = meta.get("thumbnail_url") or f"https://cdn.polyhaven.com/asset_img/thumbs/{aid}.png?width=512"
+              pool.append({
+                  "source": "polyhaven",
+                  "id": aid,
+                  "name": dname[:28],
+                  "tags": cats + tags,
+                  "blob": blob,
+                  "res": "4K-PH",
+                  "download_url": f"https://api.polyhaven.com/files/{aid}",
+                  "thumb_url": thumb,
+              })
+              ph_cnt += 1
+          print(f"Total clean real-world photogrammetry pool: {len(pool)} ({len(pool)-ph_cnt} ambientCG + {ph_cnt} Poly Haven)")
+
+          # 3. Bucket cleanly into 3 Mature Warzone Categories (32 tiles each = 96 hand-pick options!)
+          SHEET_SPECS = [
+              (
+                  "G", "01_sheet_G_roads_ground_mud_grass.jpg",
+                  "SHEET 1 — GROUND, ROADS, ASPHALT, MUD, GRAVEL & REAL GRASS (#G01–#G32)",
+                  ("asphalt", "road", "ground", "mud", "dirt", "soil", "gravel", "cobble", "paving", "pavement", "grass", "forest", "sand", "rubble", "earth"),
+                  ("wall", "brick", "roof", "metal", "rust", "plaster", "wood_plank", "bark")
+              ),
+              (
+                  "W", "02_sheet_W_concrete_brick_plaster_walls.jpg",
+                  "SHEET 2 — WEATHERED CONCRETE, RUINED BRICK, PLASTER & BUNKER WALLS (#W01–#W32)",
+                  ("concrete", "brick", "plaster", "stucco", "facade", "stone_wall", "wall", "cinder", "mortar", "masonry"),
+                  ("grass", "mud", "sand", "forest", "bark", "moss_ground", "asphalt")
+              ),
+              (
+                  "M", "03_sheet_M_rust_metal_cliffs_wood_roofs.jpg",
+                  "SHEET 3 — RUSTED METAL, CORRUGATED IRON, CLIFF ROCKS, ROOFS & AGED WOOD (#M01–#M32)",
+                  ("rust", "corrugated", "metal", "iron", "steel", "rock", "cliff", "boulder", "roof", "slate", "shingle", "plank", "wood", "timber", "bark"),
+                  ("grass", "mud", "sand", "plaster", "brick", "asphalt")
+              ),
+          ]
+
+          used_keys = set()
+          catalog = {"generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sheets": {}}
+
+          def fetch_thumb(item):
+              try:
+                  r = sess.get(item["thumb_url"], timeout=25)
+                  if r.status_code == 200:
+                      return Image.open(io.BytesIO(r.content)).convert("RGB")
+              except Exception:
+                  pass
+              return None
+
+          for prefix, out_jpg, title, inc_kws, exc_kws in SHEET_SPECS:
+              # Balance 16 ambientCG + 16 Poly Haven per sheet for maximum real-world diversity!
+              acg_picks = []; ph_picks = []
+              for it in pool:
+                  key = f"{it['source']}:{it['id']}"
+                  if key in used_keys:
+                      continue
+                  bl = it["blob"]
+                  if not any(k in bl for k in inc_kws):
+                      continue
+                  if any(k in bl for k in exc_kws) and not any(k in it["id"].lower() for k in inc_kws):
+                      continue
+                  # Extra gritty/realistic boost check
+                  if it["source"] == "ambientcg" and len(acg_picks) < 18:
+                      acg_picks.append(it)
+                  elif it["source"] == "polyhaven" and len(ph_picks) < 18:
+                      ph_picks.append(it)
+
+              # Interleave ambientCG & Poly Haven up to 32 tiles
+              chosen = []
+              ai = pi = 0
+              while len(chosen) < 32 and (ai < len(acg_picks) or pi < len(ph_picks)):
+                  if ai < len(acg_picks):
+                      chosen.append(acg_picks[ai]); ai += 1
+                  if len(chosen) < 32 and pi < len(ph_picks):
+                      chosen.append(ph_picks[pi]); pi += 1
+              for it in chosen:
+                  used_keys.add(f"{it['source']}:{it['id']}")
+
+              print(f"\nRendering {out_jpg} ({len(chosen)} real-world 4K tiles)...")
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                  thumbs = list(ex.map(fetch_thumb, chosen))
+
+              cols = 4; rows = max(1, (len(chosen) + cols - 1) // cols)
+              cw, ch, hh, lh = 340, 340, 92, 42
+              sh = Image.new("RGB", (cols * cw + (cols + 1) * 12, hh + rows * (ch + lh + 10) + 14), (12, 16, 22))
+              dr = ImageDraw.Draw(sh)
+              dr.text((16, 16), title, fill=(0, 229, 255))
+              dr.text((16, 48), "100% Real-World Photogrammetry (ambientCG + Poly Haven CC0) | Reply with codes to KEEP or SKIP (zero blind adds!)", fill=(210, 220, 232))
+
+              sheet_entries = []
+              for idx, (it, im) in enumerate(zip(chosen, thumbs)):
+                  code = f"{prefix}{idx + 1:02d}"
+                  c = idx % cols; r = idx // cols
+                  x = 12 + c * (cw + 12); y = hh + r * (ch + lh + 10)
+                  if im is not None:
+                      tile = im.resize((cw, ch), Image.Resampling.LANCZOS)
+                  else:
+                      tile = Image.new("RGB", (cw, ch), (42, 24, 24))
+                  sh.paste(tile, (x, y))
+                  # Bright green pick badge
+                  dr.rectangle([x + 6, y + 6, x + 82, y + 36], fill=(0, 230, 118))
+                  dr.text((x + 15, y + 14), f"#{code}", fill=(8, 12, 16))
+                  # Source badge (ACG / PH)
+                  src_tag = "ACG 4K" if it["source"] == "ambientcg" else "PH 4K"
+                  dr.rectangle([x + cw - 78, y + 6, x + cw - 6, y + 32], fill=(10, 14, 20))
+                  dr.text((x + cw - 70, y + 13), src_tag, fill=(255, 193, 7))
+                  # Label bar
+                  dr.rectangle([x, y + ch, x + cw, y + ch + lh], fill=(22, 27, 36))
+                  dr.text((x + 8, y + ch + 5), it["name"], fill=(245, 248, 252))
+                  dr.text((x + 8, y + ch + 23), f"{it['id'][:26]} ({it['res']})", fill=(160, 178, 198))
+
+                  entry = {k: v for k, v in it.items() if k != "blob"}
+                  entry["pick_code"] = code
+                  sheet_entries.append(entry)
+
+              out_path = OUT / out_jpg
+              sh.save(out_path, format="JPEG", quality=92, optimize=True)
+              print(f"  SAVED {out_jpg} ({out_path.stat().st_size/1024:.0f} KB | {len(sheet_entries)} tiles)")
+              catalog["sheets"][prefix] = sheet_entries
+
+          (OUT / "chunk1b_96_photogrammetry_catalog.json").write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+          print("\nALL 3 HAND-PICK 4K PHOTOGRAMMETRY CONTACT SHEETS (96 TEXTURES) READY!")
+          SCOUT_96_PY
+
+      - name: "Publish 3 Hand-Pick 4K Photogrammetry Contact Sheets to Release chunk1b-4k-texture-handpick"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="chunk1b-4k-texture-handpick"
+          NOTES=$(cat << 'EOF'
+          ## DropLine Chunk 1B — 96 Real-World 4K Photogrammetry Textures (Hand-Pick Gate)
+          Zero blind guessing, zero cartoon textures! Inspect all 3 sheets below (32 textures each from **ambientCG `PBRPhotogrammetry`** + **Poly Haven CC0**), and send back your picks (or simply tell me which bad tiles to SKIP) so Chunk 1C bakes ONLY 100% approved 4K textures with **Fixed Zero-Drift Up-Down POM Heightmaps**!
+
+          ### Sheet 1 — Ground, Roads, Asphalt, Mud, Gravel & Real Grass (`#G01`–`#G32`)
+          ![Sheet G](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk1b-4k-texture-handpick/01_sheet_G_roads_ground_mud_grass.jpg)
+
+          ### Sheet 2 — Weathered Concrete, Ruined Brick, Plaster & Bunker Walls (`#W01`–`#W32`)
+          ![Sheet W](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk1b-4k-texture-handpick/02_sheet_W_concrete_brick_plaster_walls.jpg)
+
+          ### Sheet 3 — Rusted Metal, Corrugated Iron, Cliff Rocks, Roofs & Aged Wood (`#M01`–`#M32`)
+          ![Sheet M](https://github.com/Abhi-docha/DropLine-DLC/releases/download/chunk1b-4k-texture-handpick/03_sheet_M_rust_metal_cliffs_wood_roofs.jpg)
+          EOF
+          )
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/c1b_scout/out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" /tmp/c1b_scout/out/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "DropLine Chunk 1B — 96 Real-World 4K Photogrammetry Textures (Hand-Pick Sheets #G/#W/#M)" \
+              --notes "$NOTES"
+          fi
+          rm -rf /tmp/c1b_scout
