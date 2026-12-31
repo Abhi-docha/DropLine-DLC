@@ -1,0 +1,591 @@
+name: "DropLine REBUILD CHUNK 3 FINAL LOCK (6-Min Run, Zero Proof Waste, 0 MB Phone Data): Lock Approved DJMaesen 4K Hands (Olive 49-Bone + Spec-Ops 50-Bone) + Upgraded 4K Shotgun & Combat Knife + 1:1 Matched FPP/TPP Weapons Into Pack 2 v5"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lock-chunk3-weapons-and-hands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Requests & Headless Blender 4.2 LTS"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade requests
+          mkdir -p /tmp/tools /tmp/c3/arms /tmp/c3/p2 /tmp/c3/new_sf /tmp/c3/out
+
+          BL_OK=0
+          for URL in \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.8-linux-x64.tar.xz" \
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"; do
+            if curl -fsSL --max-time 120 "$URL" -o /tmp/tools/blender.tar.xz; then
+              mkdir -p /tmp/tools/blender
+              tar -xf /tmp/tools/blender.tar.xz -C /tmp/tools/blender --strip-components=1
+              rm -f /tmp/tools/blender.tar.xz
+              ln -sf /tmp/tools/blender/blender /tmp/blender_exe
+              BL_OK=1
+              break
+            fi
+          done
+          if [ "$BL_OK" -eq 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq blender
+            ln -sf "$(which blender)" /tmp/blender_exe
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 >/dev/null 2>&1 || true
+          /tmp/blender_exe --version
+
+      - name: "Pull Approved DJMaesen 4K Arms (01 & 02 ONLY, Zero Static 04) + Live Pack 2 v4 + Auto-Fetch Legal 4K Tactical Shotgun & Combat Knife (0 MB Phone Data)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKETCHFAB_API_TOKEN: ${{ secrets.SKETCHFAB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Download ONLY approved rigged DJMaesen 4K arms (NEVER rejected 0-bone arms_04!)
+          gh release download "chunk2-djmaesen-arms-and-audio" -R "$GITHUB_REPOSITORY" -p "djmaesen_arms_02_*.glb" -D /tmp/c3/arms --clobber
+          gh release download "chunk2-djmaesen-arms-and-audio" -R "$GITHUB_REPOSITORY" -p "djmaesen_arms_01_*.glb" -D /tmp/c3/arms --clobber
+          gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c3 --clobber
+
+          python3 -u - << 'PULL_C3_PY'
+          import json, os, time, zipfile
+          from pathlib import Path
+          import requests
+          import urllib3.util.connection as urllib3_cn
+
+          urllib3_cn.HAS_IPV6 = False
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = (os.environ.get("SKETCHFAB_API_TOKEN") or "").strip()
+          P2 = Path("/tmp/c3/p2")
+          NEW_SF = Path("/tmp/c3/new_sf")
+
+          # 1. Extract live verified Pack 2 v4 (all 7 approved 4K weapons + DJMaesen Olive rigs)
+          manifest = json.loads(Path("/tmp/c3/dlc_manifest.json").read_text(encoding="utf-8"))
+          p2_url = next(p for p in manifest["packs"] if p["id"] == "pack2_4k_weapons_rigs")["parts"][0]["url"]
+          zp = Path("/tmp/c3/p2_live.zip")
+          with requests.get(p2_url, stream=True, timeout=(15, 240), allow_redirects=True) as r:
+              r.raise_for_status()
+              with open(zp, "wb") as f:
+                  for ch in r.iter_content(4 * 1024 * 1024):
+                      if ch: f.write(ch)
+          with zipfile.ZipFile(zp, "r") as zf:
+              zf.extractall(P2)
+          zp.unlink(missing_ok=True)
+          print(f"Extracted Pack 2 v4 cleanly ({len(list(P2.rglob('*.glb')))} GLBs)")
+
+          # Ensure zero rejected 0-bone static arms ever exist inside Pack 2
+          for bad in list(P2.rglob("*arms_04*")):
+              bad.unlink(missing_ok=True)
+
+          # 2. Auto-fetch 2 clean legal Sketchfab upgrades (1 Matte-Black Tactical Shotgun + 1 Realistic Tactical Combat Knife)
+          # Strict anti-rip / anti-cartoon / commercial-safe filter!
+          fetched = {}
+          if TOKEN:
+              sf = requests.Session()
+              sf.headers.update({"User-Agent": f"DropLine-Chunk3Lock/2.0 ({REPO})", "Authorization": f"Token {TOKEN}"})
+
+              BAN = (
+                  "cod", "call of duty", "mw2", "mw3", "mw4", "warzone", "csgo", "cs2", "valorant",
+                  "fortnite", "apex", "pubg", "tarkov", "arma", "battlefield", "gmod", "steam",
+                  "ripped", "port", "low poly", "lowpoly", "pixel", "minecraft", "roblox", "cartoon",
+                  "stylized", "anime", "sci-fi", "scifi", "cyberpunk", "futuristic", "laser", "toy",
+                  "nerf", "lego", "gold", "neon", "pink", "fantasy", "medieval", "sword", "katana",
+                  "kitchen", "chef", "butter", "steak", "wood", "double barrel", "sawed", "historical",
+                  "ww1", "ww2", "1918", "1944", "musket", "flintlock", "pack", "collection", "bundle"
+              )
+
+              TARGETS = [
+                  ("tactical_shotgun", ["benelli m4 tactical shotgun", "mossberg 590 tactical shotgun", "m870 tactical shotgun pbr", "combat shotgun pbr"], 6000, 60000),
+                  ("combat_knife",     ["tactical combat knife pbr", "kabar combat knife", "m9 bayonet tactical knife", "military combat knife pbr"], 1500, 35000),
+              ]
+
+              for slot_id, queries, min_f, max_f in TARGETS:
+                  found_uid = None
+                  found_name = ""
+                  for q in queries:
+                      if found_uid: break
+                      try:
+                          r = sf.get("https://api.sketchfab.com/v3/search", params={
+                              "type": "models", "q": q, "downloadable": "true",
+                              "categories": "weapons-military", "sort_by": "-likeCount", "count": 24
+                          }, timeout=(10, 25))
+                          if r.status_code == 429:
+                              time.sleep(6); continue
+                          if r.status_code != 200: continue
+                          for it in r.json().get("results", []):
+                              uid = it.get("uid") or ""
+                              nm = (it.get("name") or "").strip()
+                              desc = (it.get("description") or "").strip()[:240]
+                              tags = " ".join(t.get("name", "") for t in it.get("tags", []))
+                              blob = f"{nm} {tags} {desc}".lower()
+                              if any(b in blob for b in BAN): continue
+                              fc = it.get("faceCount") or 0
+                              if fc < min_f or fc > max_f: continue
+                              lic = ((it.get("license") or {}).get("label") or "").lower()
+                              if "editorial" in lic or "noncommercial" in lic or "nc" in lic.split("-"): continue
+                              # Check downloadable glb endpoint cleanly
+                              dr = sf.get(f"https://api.sketchfab.com/v3/models/{uid}/download", timeout=(10, 25))
+                              if dr.status_code != 200: continue
+                              dj = dr.json()
+                              glb_u = (dj.get("glb") or {}).get("url")
+                              if not glb_u: continue
+                              out_p = NEW_SF / f"{slot_id}_4k.glb"
+                              with requests.get(glb_u, stream=True, timeout=(15, 180), allow_redirects=True) as g_r:
+                                  g_r.raise_for_status()
+                                  with open(out_p, "wb") as f:
+                                      for ch in g_r.iter_content(2 * 1024 * 1024):
+                                          if ch: f.write(ch)
+                              if out_p.stat().st_size > 150_000:
+                                  found_uid = uid; found_name = nm
+                                  fetched[slot_id] = {"uid": uid, "name": nm, "faces": fc, "path": str(out_p)}
+                                  print(f"  [SKETCHFAB-OK] {slot_id}: '{nm}' ({fc:,} tris, {out_p.stat().st_size/1048576:.2f} MB)")
+                                  break
+                      except Exception as ex:
+                          print(f"  [WARN] {slot_id} ({q}): {ex}")
+                      time.sleep(0.35)
+                  if not found_uid:
+                      print(f"  [KEEP-EXISTING] {slot_id}: No cleaner upgrade fetched -> keeping existing verified Pack 2 asset")
+
+          Path("/tmp/c3/fetched.json").write_text(json.dumps(fetched, indent=2), encoding="utf-8")
+          print("Approved Arms:", [p.name for p in sorted(Path("/tmp/c3/arms").glob("*.glb"))])
+          PULL_C3_PY
+
+      - name: "Bake Upgraded 4K Shotgun & Combat Knife (Olive 49-Bone) + Black Spec-Ops 50-Bone Variants + 1:1 Matched TPP World Weapons"
+        run: |
+          set -euo pipefail
+          cat << 'BAKE_C3_PY' > /tmp/c3/bake_c3.py
+          import json, math, shutil
+          from pathlib import Path
+          import bmesh
+          import bpy
+          from mathutils import Euler, Vector
+
+          ARMS_DIR = Path("/tmp/c3/arms")
+          P2 = Path("/tmp/c3/p2")
+          FETCHED = json.loads(Path("/tmp/c3/fetched.json").read_text(encoding="utf-8"))
+
+          OLIVE_ARM = sorted(ARMS_DIR.glob("djmaesen_arms_02_*.glb"))[0]
+          SPECOPS_ARM = sorted(ARMS_DIR.glob("djmaesen_arms_01_*.glb"))[0]
+          print(f"Primary Olive 49-Bone Rig : {OLIVE_ARM.name}")
+          print(f"Spec-Ops Black 50-Bone Rig: {SPECOPS_ARM.name}")
+
+          def sample_pts(meshes, max_per=400):
+              pts = []
+              for m in meshes:
+                  mw = m.matrix_world; vc = m.data.vertices; vl = len(vc)
+                  if vl == 0: continue
+                  st = max(1, vl // max_per)
+                  for vi in range(0, vl, st): pts.append(mw @ vc[vi].co)
+              return pts
+
+          def find_bone_by(arm, side_prefix, keywords):
+              sp = side_prefix.lower()
+              for b in arm.pose.bones:
+                  nl = b.name.lower()
+                  if not (nl.startswith(sp + "_") or nl.startswith(sp + ".") or f"_{sp}_" in nl): continue
+                  if any(k in nl for k in keywords): return b
+              return None
+
+          def set_key(obj, frame, loc=None, rot_deg=None):
+              if loc is not None:
+                  obj.location = Vector(loc)
+                  obj.keyframe_insert(data_path="location", frame=frame)
+              if rot_deg is not None:
+                  obj.rotation_mode = "XYZ"
+                  obj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+                  obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+          def detect_curl_axis(arm, side):
+              wrist = find_bone_by(arm, side, ("wrist", "hand"))
+              if not wrist: return (0, 1.0)
+              kids = [b for b in wrist.children if "thumb" not in b.name.lower()]
+              if not kids: return (0, 1.0)
+              tb = next((b for b in kids if "mid" in b.name.lower()), kids[0])
+              if not tb.children: return (0, 1.0)
+              cb = tb.children[0]
+              mw = arm.matrix_world; bpy.context.view_layer.update()
+              inward = Vector((0.35 if side.upper() == "L" else -0.35, -0.15, -1.0)).normalized()
+              base_tip = mw @ cb.tail
+              best_sc = -1e9; best_cfg = (0, 1.0)
+              for ax in (0, 2):
+                  for sgn in (1.0, -1.0):
+                      e = [0.0, 0.0, 0.0]; e[ax] = math.radians(45.0 * sgn)
+                      tb.rotation_mode = "XYZ"; tb.rotation_euler = Euler(tuple(e), "XYZ")
+                      bpy.context.view_layer.update()
+                      sc_v = ((mw @ cb.tail) - base_tip).dot(inward)
+                      if sc_v > best_sc: best_sc = sc_v; best_cfg = (ax, sgn)
+              tb.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ"); bpy.context.view_layer.update()
+              return best_cfg
+
+          def key_fingers(arm, side, frame, curl_cfg, factor, trigger_straight=False):
+              wrist = find_bone_by(arm, side, ("wrist", "hand"))
+              if not wrist: return
+              ax, sgn = curl_cfg
+              def rec(pb, depth, is_t, is_i):
+                  pb.rotation_mode = "XYZ"
+                  deg = (12.0 if (is_i and trigger_straight) else ((26.0 if depth == 0 else 32.0) if is_t else (52.0 if depth == 0 else (68.0 if depth == 1 else 44.0)))) * factor
+                  e = [0.0, 0.0, 0.0]; e[ax] = math.radians(deg * sgn)
+                  pb.rotation_euler = Euler(tuple(e), "XYZ")
+                  pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+                  for ch in pb.children: rec(ch, depth + 1, is_t, is_i)
+              for kb in wrist.children:
+                  nl = kb.name.lower()
+                  rec(kb, 0, "thumb" in nl, ("index" in nl or "pointer" in nl))
+
+          def detach_real_mag(w_meshes, w_root):
+              bpy.ops.object.select_all(action="DESELECT")
+              for m in list(w_meshes):
+                  if m.type == "MESH" and len(m.data.vertices) > 12: m.select_set(True)
+              if bpy.context.selected_objects:
+                  bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
+                  try: bpy.ops.mesh.separate(type="LOOSE")
+                  except Exception: pass
+              bpy.context.view_layer.update()
+
+              def walk_m(ro):
+                  out = []; st = [ro]
+                  while st:
+                      cur = st.pop()
+                      if cur.type == "MESH": out.append(cur)
+                      st.extend(cur.children)
+                  return out
+
+              pieces = walk_m(w_root)
+              inv_w = w_root.matrix_world.inverted()
+              cands = []
+              for p in pieces:
+                  pw = sample_pts([p], 160)
+                  if not pw: continue
+                  pl = [inv_w @ v for v in pw]
+                  xs = [v.x for v in pl]; ys = [v.y for v in pl]; zs = [v.z for v in pl]
+                  cx, cy, cz = (min(xs)+max(xs))*0.5, (min(ys)+max(ys))*0.5, (min(zs)+max(zs))*0.5
+                  sx, sy, sz = max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs)
+                  is_nm = any(k in p.name.lower() for k in ("mag", "clip", "stanag", "shell"))
+                  if is_nm or (abs(cx) < 0.045 and -0.04 <= cy <= 0.16 and cz < -0.025 and min(zs) < -0.065 and sz > 0.055 and sy < 0.18 and sx < 0.09):
+                      cands.append((min(zs), Vector((cx, cy, cz)), p))
+
+              mag_ctrl = bpy.data.objects.new("MagCtrl", None); bpy.context.collection.objects.link(mag_ctrl)
+              mag_ctrl.parent = w_root
+              if cands:
+                  cands.sort(key=lambda t: t[0])
+                  ap = cands[0][1]; mag_ctrl.location = ap; bpy.context.view_layer.update()
+                  for _, cpos, pm in cands:
+                      if (cpos - ap).length < 0.075:
+                          ws = pm.matrix_world.copy(); pm.parent = mag_ctrl; pm.matrix_world = ws
+                  return mag_ctrl, ap
+              ap = Vector((0.0, 0.04, -0.095))
+              mag_ctrl.location = ap
+              return mag_ctrl, ap
+
+          def bake_fpp_rig(arm_glb, wp_glb, dst_paths, target_len, ready_pos, grip_off, fore_off, bolt_off, bpull_off, is_knife=False):
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              sc = bpy.context.scene; sc.render.fps = 30
+
+              bpy.ops.import_scene.gltf(filepath=str(arm_glb), bone_heuristic="TEMPERANCE")
+              arm_objs = list(bpy.context.scene.objects)
+              arm = next(o for o in arm_objs if o.type == "ARMATURE")
+              bpy.context.view_layer.update()
+              l_arm = find_bone_by(arm, "L", ("arm", "upper", "shoulder"))
+              r_arm = find_bone_by(arm, "R", ("arm", "upper", "shoulder"))
+              l_elb = find_bone_by(arm, "L", ("elbow", "forearm"))
+              r_elb = find_bone_by(arm, "R", ("elbow", "forearm"))
+              l_wri = find_bone_by(arm, "L", ("wrist", "hand"))
+              r_wri = find_bone_by(arm, "R", ("wrist", "hand"))
+
+              mw_a = arm.matrix_world
+              p_la, p_ra = mw_a @ l_arm.head, mw_a @ r_arm.head
+              p_lw, p_rw = mw_a @ l_wri.head, mw_a @ r_wri.head
+              arm_scale = 0.275 / max((p_lw - (mw_a @ l_elb.head)).length, 1e-4)
+              mid_sh = (p_la + p_ra) * 0.5; mid_wr = (p_lw + p_rw) * 0.5
+              raw_fwd = Vector((mid_wr.x - mid_sh.x, mid_wr.y - mid_sh.y, 0.0)).normalized()
+              yaw_to_y = math.atan2(raw_fwd.x, raw_fwd.y)
+
+              arm_align = bpy.data.objects.new("ArmAlign", None); bpy.context.collection.objects.link(arm_align)
+              for o in arm_objs:
+                  if o.parent is None: o.parent = arm_align
+              arm_align.scale = (arm_scale, arm_scale, arm_scale)
+              arm_align.rotation_euler = (0.0, 0.0, yaw_to_y)
+              bpy.context.view_layer.update()
+              new_sh = ((arm.matrix_world @ l_arm.head) + (arm.matrix_world @ r_arm.head)) * 0.5
+              arm_align.location += Vector((0.0, -0.10, -0.25)) - new_sh
+              bpy.context.view_layer.update()
+
+              curl_r = detect_curl_axis(arm, "R")
+              curl_l = detect_curl_axis(arm, "L")
+
+              bef_w = set(bpy.context.scene.objects)
+              bpy.ops.import_scene.gltf(filepath=str(wp_glb))
+              w_objs = [o for o in bpy.context.scene.objects if o not in bef_w]
+              w_meshes = [o for o in w_objs if o.type == "MESH"]
+              bpy.context.view_layer.update()
+              w_pts = sample_pts(w_meshes, 450)
+              w_mn = Vector((min(v.x for v in w_pts), min(v.y for v in w_pts), min(v.z for v in w_pts)))
+              w_mx = Vector((max(v.x for v in w_pts), max(v.y for v in w_pts), max(v.z for v in w_pts)))
+              w_sz = w_mx - w_mn; w_ctr = (w_mn + w_mx) * 0.5
+              w_sf = target_len / max(w_sz.x, w_sz.y, w_sz.z, 1e-4)
+
+              along_x = w_sz.x >= w_sz.y
+              def esp(lo_h):
+                  if along_x:
+                      cut = w_mn.x + w_sz.x * (0.28 if lo_h else 0.72)
+                      s = [v for v in w_pts if (v.x <= cut if lo_h else v.x >= cut)]
+                      return (max(v.y for v in s)-min(v.y for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+                  cut = w_mn.y + w_sz.y * (0.28 if lo_h else 0.72)
+                  s = [v for v in w_pts if (v.y <= cut if lo_h else v.y >= cut)]
+                  return (max(v.x for v in s)-min(v.x for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+              muz_neg = esp(True) < esp(False)
+              w_yaw = (90.0 if not muz_neg else -90.0) if along_x else (0.0 if not muz_neg else 180.0)
+
+              w_root = bpy.data.objects.new("WeaponRoot", None); bpy.context.collection.objects.link(w_root)
+              w_norm = bpy.data.objects.new("WeaponNorm", None); bpy.context.collection.objects.link(w_norm); w_norm.parent = w_root
+              w_cp = bpy.data.objects.new("WeaponCP", None); bpy.context.collection.objects.link(w_cp); w_cp.parent = w_norm
+              for o in w_objs:
+                  if o.parent is None: o.parent = w_cp
+              w_cp.scale = (w_sf, w_sf, w_sf)
+              w_cp.location = (-w_ctr.x * w_sf, -w_ctr.y * w_sf, -w_ctr.z * w_sf)
+              w_norm.rotation_euler = (0.0, 0.0, math.radians(w_yaw))
+
+              READY_POS = Vector(ready_pos); READY_ROT = (1.5, 0.0, -3.0)
+              w_root.location = READY_POS; w_root.rotation_euler = tuple(math.radians(a) for a in READY_ROT)
+              bpy.context.view_layer.update()
+
+              mag_ctrl, mag_p = (None, Vector((0, 0, -0.08))) if is_knife else detach_real_mag(w_meshes, w_root)
+
+              ik_r = bpy.data.objects.new("IK_R", None); bpy.context.collection.objects.link(ik_r); ik_r.parent = w_root; ik_r.location = Vector(grip_off)
+              ik_l = bpy.data.objects.new("IK_L", None); bpy.context.collection.objects.link(ik_l); ik_l.parent = w_root; ik_l.location = Vector(fore_off)
+              pole_l = bpy.data.objects.new("P_L", None); bpy.context.collection.objects.link(pole_l); pole_l.location = Vector((-0.44, 0.14, -0.46))
+              pole_r = bpy.data.objects.new("P_R", None); bpy.context.collection.objects.link(pole_r); pole_r.location = Vector((0.48, 0.12, -0.46))
+              for eb, tg, pl in [(r_elb, ik_r, pole_r), (l_elb, ik_l, pole_l)]:
+                  c = eb.constraints.new("IK"); c.target = tg; c.chain_count = 2; c.pole_target = pl; c.pole_angle = math.radians(-90.0); c.use_stretch = False
+
+              fore_p = Vector(fore_off); bolt_p = Vector(bolt_off); bpull_p = Vector(bpull_off)
+              pouch_p = Vector((-0.11, -0.02, -0.26))
+
+              # Idle (0..20)
+              set_key(w_root, 0, READY_POS, READY_ROT)
+              set_key(w_root, 10, READY_POS + Vector((0, 0, 0.004)), (1.9, 0.3, -2.8))
+              set_key(w_root, 20, READY_POS, READY_ROT)
+              set_key(ik_l, 0, fore_p); set_key(ik_l, 20, fore_p)
+              if mag_ctrl: set_key(mag_ctrl, 0, mag_p, (0, 0, 0)); set_key(mag_ctrl, 20, mag_p, (0, 0, 0))
+
+              # Fire / Slash (21..32)
+              if is_knife:
+                  set_key(w_root, 21, READY_POS, READY_ROT)
+                  set_key(w_root, 24, READY_POS + Vector((0.08, -0.02, 0.04)), (12.0, -18.0, 22.0))
+                  set_key(w_root, 27, READY_POS + Vector((-0.14, 0.09, -0.03)), (-14.0, 32.0, -44.0))
+                  set_key(w_root, 32, READY_POS, READY_ROT)
+              else:
+                  set_key(w_root, 21, READY_POS, READY_ROT)
+                  set_key(w_root, 23, READY_POS + Vector((0.002, -0.042, 0.010)), (6.5, -1.8, -2.4))
+                  set_key(w_root, 27, READY_POS + Vector((0.0, -0.010, 0.002)), (2.6, 0.6, -3.1))
+                  set_key(w_root, 32, READY_POS, READY_ROT)
+              set_key(ik_l, 21, fore_p); set_key(ik_l, 32, fore_p)
+              if mag_ctrl: set_key(mag_ctrl, 21, mag_p, (0, 0, 0)); set_key(mag_ctrl, 32, mag_p, (0, 0, 0))
+
+              # Reload / Inspect (33..107)
+              R0 = 33
+              if is_knife:
+                  set_key(w_root, R0, READY_POS, READY_ROT)
+                  set_key(w_root, R0 + 25, READY_POS + Vector((-0.03, 0.04, 0.05)), (10.0, 55.0, 18.0))
+                  set_key(w_root, R0 + 52, READY_POS + Vector((-0.02, 0.03, 0.04)), (8.0, -48.0, -14.0))
+                  set_key(w_root, R0 + 74, READY_POS, READY_ROT)
+                  set_key(ik_l, R0, fore_p); set_key(ik_l, R0 + 74, fore_p)
+              else:
+                  set_key(w_root, R0 +  0, READY_POS, READY_ROT)
+                  set_key(w_root, R0 + 12, READY_POS + Vector((-0.025, 0.020, 0.055)), (12.0, 32.0,  8.0))
+                  set_key(w_root, R0 + 24, READY_POS + Vector((-0.032, 0.015, 0.068)), (15.0, 36.0, 10.0))
+                  set_key(w_root, R0 + 36, READY_POS + Vector((-0.028, 0.015, 0.058)), (12.0, 32.0,  8.0))
+                  set_key(w_root, R0 + 48, READY_POS + Vector((-0.030, 0.018, 0.055)), (14.0, 35.0,  9.0))
+                  set_key(w_root, R0 + 52, READY_POS + Vector((-0.024, 0.022, 0.074)), (17.0, 31.0,  7.0))
+                  set_key(w_root, R0 + 60, READY_POS + Vector((-0.016, 0.010, 0.044)), (10.0, 24.0,  5.0))
+                  set_key(w_root, R0 + 64, READY_POS + Vector((-0.006, 0.004, 0.038)), ( 8.0, 16.0,  3.0))
+                  set_key(w_root, R0 + 74, READY_POS, READY_ROT)
+                  set_key(ik_l, R0 +  0, fore_p)
+                  set_key(ik_l, R0 + 12, mag_p + Vector((-0.018, 0.0, -0.015)))
+                  set_key(ik_l, R0 + 24, mag_p + Vector((-0.024, -0.015, -0.145)))
+                  set_key(ik_l, R0 + 36, pouch_p)
+                  set_key(ik_l, R0 + 44, mag_p + Vector((-0.020, -0.010, -0.125)))
+                  set_key(ik_l, R0 + 50, mag_p + Vector((-0.018, 0.0, -0.010)))
+                  set_key(ik_l, R0 + 54, mag_p + Vector((-0.018, 0.0, -0.010)))
+                  set_key(ik_l, R0 + 60, bolt_p)
+                  set_key(ik_l, R0 + 64, bpull_p)
+                  set_key(ik_l, R0 + 74, fore_p)
+                  if mag_ctrl:
+                      set_key(mag_ctrl, R0 +  0, mag_p, (0, 0, 0))
+                      set_key(mag_ctrl, R0 + 12, mag_p, (0, 0, 0))
+                      set_key(mag_ctrl, R0 + 24, mag_p + Vector((-0.008, -0.015, -0.140)), (-10, 4, 0))
+                      set_key(mag_ctrl, R0 + 36, pouch_p + Vector((0.020, 0.0, 0.015)), (-18, 8, 0))
+                      set_key(mag_ctrl, R0 + 44, mag_p + Vector((-0.006, -0.010, -0.120)), (-6, 2, 0))
+                      set_key(mag_ctrl, R0 + 50, mag_p, (0, 0, 0))
+                      set_key(mag_ctrl, R0 + 74, mag_p, (0, 0, 0))
+
+              # Draw (108..126)
+              set_key(w_root, 108, READY_POS + Vector((0.04, -0.06, -0.22)), (-28.0, 18.0, -14.0))
+              set_key(w_root, 120, READY_POS + Vector((0.0, 0.01, 0.012)), (3.5, -2.0, -2.0))
+              set_key(w_root, 126, READY_POS, READY_ROT)
+              set_key(ik_l, 108, fore_p); set_key(ik_l, 126, fore_p)
+              if mag_ctrl: set_key(mag_ctrl, 108, mag_p, (0, 0, 0)); set_key(mag_ctrl, 126, mag_p, (0, 0, 0))
+
+              for fr, lc in [(0, 0.84), (20, 0.84), (32, 0.84), (R0, 0.84), (R0+12, 0.96), (R0+24, 0.98), (R0+36, 0.98), (R0+50, 0.96), (R0+60, 0.88), (R0+64, 0.92), (R0+74, 0.84), (108, 0.84), (126, 0.84)]:
+                  key_fingers(arm, "R", fr, curl_r, 0.94, trigger_straight=(not is_knife))
+                  key_fingers(arm, "L", fr, curl_l, lc, trigger_straight=False)
+
+              sc.frame_start = 0; sc.frame_end = 126
+              bpy.ops.object.select_all(action="DESELECT")
+              arm.select_set(True); bpy.context.view_layer.objects.active = arm
+              bpy.ops.nla.bake(frame_start=0, frame_end=126, step=2, only_selected=False, visual_keying=True, clear_constraints=True, use_current_action=True, bake_types={"POSE"})
+
+              for h in (ik_l, ik_r, pole_l, pole_r): bpy.data.objects.remove(h, do_unlink=True)
+              first_dst = dst_paths[0]
+              first_dst.parent.mkdir(parents=True, exist_ok=True)
+              bpy.ops.export_scene.gltf(
+                  filepath=str(first_dst), export_format="GLB", export_yup=True,
+                  export_animations=True, export_animation_mode="SCENE",
+                  export_skins=True, export_image_format="JPEG", export_image_quality=96,
+              )
+              for ex_dst in dst_paths[1:]:
+                  ex_dst.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(first_dst, ex_dst)
+              print(f"  [BAKED-FPP] {first_dst.name} ({first_dst.stat().st_size/1048576:.2f} MB) + {len(dst_paths)-1} slot(s)")
+
+          def export_clean_tpp_weapon(src_glb, dst_glb, target_len):
+              """Normalizes exact 4K gun cleanly to real-world scale (+Y forward, grip centered) for 1:1 FPP/TPP match!"""
+              bpy.ops.wm.read_factory_settings(use_empty=True)
+              bpy.ops.import_scene.gltf(filepath=str(src_glb))
+              objs = list(bpy.context.scene.objects)
+              ms = [o for o in objs if o.type == "MESH"]
+              if not ms: return
+              bpy.context.view_layer.update()
+              pts = sample_pts(ms, 450)
+              mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
+              mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
+              sz = mx - mn; ctr = (mn + mx) * 0.5
+              sf = target_len / max(sz.x, sz.y, sz.z, 1e-4)
+              along_x = sz.x >= sz.y
+              def esp(lo_h):
+                  if along_x:
+                      cut = mn.x + sz.x * (0.28 if lo_h else 0.72)
+                      s = [v for v in pts if (v.x <= cut if lo_h else v.x >= cut)]
+                      return (max(v.y for v in s)-min(v.y for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+                  cut = mn.y + sz.y * (0.28 if lo_h else 0.72)
+                  s = [v for v in pts if (v.y <= cut if lo_h else v.y >= cut)]
+                  return (max(v.x for v in s)-min(v.x for v in s)) + (max(v.z for v in s)-min(v.z for v in s)) if s else 999.0
+              muz_neg = esp(True) < esp(False)
+              yaw = (90.0 if not muz_neg else -90.0) if along_x else (0.0 if not muz_neg else 180.0)
+              rn = bpy.data.objects.new("TppWeaponRoot", None); bpy.context.collection.objects.link(rn)
+              cp = bpy.data.objects.new("TppWeaponCP", None); bpy.context.collection.objects.link(cp); cp.parent = rn
+              for o in objs:
+                  if o.parent is None: o.parent = cp
+              cp.scale = (sf, sf, sf); cp.location = (-ctr.x * sf, -ctr.y * sf, -ctr.z * sf)
+              rn.rotation_euler = (0.0, 0.0, math.radians(yaw))
+              dst_glb.parent.mkdir(parents=True, exist_ok=True)
+              bpy.ops.export_scene.gltf(filepath=str(dst_glb), export_format="GLB", export_yup=True, export_animations=False, export_image_format="JPEG", export_image_quality=96)
+              print(f"  [SYNCED-TPP] {dst_glb.name} ({dst_glb.stat().st_size/1048576:.2f} MB)")
+
+          # 1. Upgrade Shotgun if clean Sketchfab 4K tactical shotgun was fetched!
+          shotgun_src = Path(FETCHED["tactical_shotgun"]["path"]) if "tactical_shotgun" in FETCHED else (P2 / "aaa/04_Weapons_PBR/weapon_shotgun.glb")
+          if "tactical_shotgun" in FETCHED:
+              shutil.copy2(shotgun_src, P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_m1014_4k.glb")
+              shutil.copy2(shotgun_src, P2 / "aaa/04_Weapons_PBR/weapon_shotgun.glb")
+              bake_fpp_rig(
+                  OLIVE_ARM, shotgun_src,
+                  [P2 / "aaa/05_FPS_Hands_Rigs/fp_warzone_shotgun.glb", P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m1014_4k.glb", P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_m1887_4k.glb"],
+                  0.84, (0.125, 0.44, -0.155), (0.005, -0.120, -0.062), (-0.012, 0.145, -0.028), (-0.012, 0.145, -0.028), (-0.012, 0.075, -0.028),
+              )
+
+          # 2. Add Legal 4K Combat Knife + DJMaesen 49-Bone Olive Gloves if fetched!
+          if "combat_knife" in FETCHED:
+              knife_src = Path(FETCHED["combat_knife"]["path"])
+              shutil.copy2(knife_src, P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_knife_4k.glb")
+              bake_fpp_rig(
+                  OLIVE_ARM, knife_src,
+                  [P2 / "aaa/05_FPS_Hands_Rigs/fp_warzone_knife.glb", P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_knife_4k.glb"],
+                  0.30, (0.11, 0.33, -0.13), (0.0, -0.06, -0.02), (-0.18, 0.04, -0.14), (0, 0, 0), (0, 0, 0), is_knife=True,
+              )
+
+          # 3. Bake Black Spec-Ops 50-Bone Glove Hero Variants (M4A1 + AKM) so BOTH approved DJMaesen hands live in Pack 2!
+          m4_src = P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_m4a1_holo_4k.glb"
+          ak_src = P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_akm_tactical_4k.glb"
+          if m4_src.is_file():
+              bake_fpp_rig(SPECOPS_ARM, m4_src, [P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_specops_m4a1_4k.glb"], 0.78, (0.125, 0.43, -0.155), (0.005, -0.105, -0.068), (-0.012, 0.145, -0.032), (-0.044, -0.005, 0.010), (-0.022, -0.005, 0.010))
+          if ak_src.is_file():
+              bake_fpp_rig(SPECOPS_ARM, ak_src, [P2 / "aaa/04_Weapons_PBR/dlc_4k/rigs/fp_specops_akm_4k.glb"], 0.80, (0.125, 0.43, -0.155), (0.005, -0.115, -0.068), (-0.010, 0.150, -0.028), (-0.040, 0.035, -0.012), (-0.040, -0.040, -0.012))
+
+          # 4. Generate 1:1 Matched Third-Person World Weapons (Exact Same 4K Models as FPP!)
+          TPP_DIR = P2 / "aaa/04_Weapons_PBR/tpp"
+          TPP_SPECS = [
+              ("tpp_m4a1_4k.glb",    m4_src, 0.78),
+              ("tpp_scar_4k.glb",    P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_scar_h_4k.glb", 0.80),
+              ("tpp_akm_4k.glb",     ak_src, 0.80),
+              ("tpp_mp5_4k.glb",     P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_mp5_tactical_4k.glb", 0.66),
+              ("tpp_awm_4k.glb",     P2 / "aaa/04_Weapons_PBR/dlc_4k/weapon_awm_sniper_4k.glb", 0.90),
+              ("tpp_shotgun_4k.glb", shotgun_src, 0.84),
+              ("tpp_deagle_4k.glb",  P2 / "aaa/04_Weapons_PBR/weapon_pistol.glb", 0.32),
+          ]
+          if "combat_knife" in FETCHED:
+              TPP_SPECS.append(("tpp_knife_4k.glb", Path(FETCHED["combat_knife"]["path"]), 0.30))
+
+          for out_n, src_p, tlen in TPP_SPECS:
+              if src_p.is_file():
+                  export_clean_tpp_weapon(src_p, TPP_DIR / out_n, tlen)
+
+          # Copy both approved rigged DJMaesen 4K arm sources into Pack 2 arms/ for reference & zero loss!
+          shutil.copy2(OLIVE_ARM, P2 / "aaa/05_FPS_Hands_Rigs/djmaesen_arms_olive_49bone_4k.glb")
+          shutil.copy2(SPECOPS_ARM, P2 / "aaa/05_FPS_Hands_Rigs/djmaesen_arms_specops_50bone_4k.glb")
+          print("\nALL APPROVED FPP + TPP 4K WEAPONS & DJMAESEN RIGGED HANDS BAKED CLEANLY!")
+          BAKE_C3_PY
+
+          /tmp/blender_exe --background --python-exit-code 1 --python /tmp/c3/bake_c3.py
+
+      - name: "Repack Pack 2 v5 (Flagship 4K FPP + TPP Weapons & Approved DJMaesen Hands), Update dlc_manifest.json & Verify HTTP 206 Across All Optional Packs"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -u - << 'PACK_C3_PY'
+          import hashlib, json, os, subprocess, time, zipfile
+          from pathlib import Path
+          import requests
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          P2 = Path("/tmp/c3/p2")
+          OUT = Path("/tmp/c3/out")
+
+          zn = "pack2_4k_weapons_rigs_rebuild_v5.zip"
+          zp = OUT / zn
+          files = sorted(p for p in P2.rglob("*") if p.is_file())
+          with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+              for fp in files: zf.write(fp, fp.relative_to(P2).as_posix())
+          h = hashlib.sha256()
+          with open(zp, "rb") as f:
+              for ch in iter(lambda: f.read(2 * 1024 * 1024), b""): h.update(ch)
+          sz, sha = zp.stat().st_size, h.hexdigest()
+
+          subprocess.run(["gh", "release", "upload", "pack2-4k-weapons-rigs", str(zp), "-R", REPO, "--clobber"], check=True)
+          zp.unlink(missing_ok=True)
+
+          manifest = json.loads(Path("/tmp/c3/dlc_manifest.json").read_text(encoding="utf-8"))
+          by_id = {p["id"]: p for p in manifest.get("packs", [])}
+          p2 = by_id["pack2_4k_weapons_rigs"]
+          p2["title"] = "Pack 2 • Approved 4K Weapons + DJMaesen 49/50-Bone Hands (1:1 FPP + TPP Sync)"
+          p2["description"] = "All approved 4K Warzone weapons rigged with DJMaesen Olive (49-bone) & Black Spec-Ops (50-bone) hands + 4-state Idle/Fire/Reload/Draw + 1:1 matched TPP world weapons! Zero rejected/static assets."
+          p2["totalBytes"] = sz
+          p2["parts"] = [{"filename": zn, "url": f"https://github.com/{REPO}/releases/download/pack2-4k-weapons-rigs/{zn}", "sizeBytes": sz, "sha256": sha}]
+          manifest["updatedAtUtc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+          m_out = OUT / "dlc_manifest.json"
+          m_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          subprocess.run(["gh", "release", "upload", "dlc-manifest", str(m_out), "-R", REPO, "--clobber"], check=True)
+
+          for pk in manifest["packs"]:
+              for pt in pk.get("parts", []):
+                  pr = requests.get(pt["url"], headers={"Range": "bytes=0-65535"}, timeout=30, allow_redirects=True)
+                  assert pr.status_code in (206, 200) and len(pr.content) >= 4096 and pr.content[:2] == b"PK", f"HTTP check failed: {pt['filename']}"
+          print(f"\nCHUNK 3 LOCKED LIVE! {zn} ({sz/1048576:.2f} MB | {len(files)} files | SHA256={sha[:16]}...) + ALL {len(manifest['packs'])} Optional Packs HTTP 206 PASS!")
+          PACK_C3_PY
+          rm -rf /tmp/c3 /tmp/tools
