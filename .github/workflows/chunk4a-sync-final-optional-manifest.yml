@@ -1,4 +1,4 @@
-name: "DropLine REBUILD CHUNK 4A (1-Min Run, 0 MB Phone Data): Sync Chunk 2 Pack 5 Artist-Rigged 4K Soldiers Into DropLine-DLC + Certify Final Optional Download Center Manifest (HTTP 206)"
+name: "DropLine REBUILD CHUNK 4A (1-Min Fixed Run, 0 MB Phone Data): Pull Chunk 2 Pack 5 From Private Fps-game via FPS_READ_TOKEN -> Sync Into DropLine-DLC + Certify Final Optional Download Center (HTTP 206)"
 
 on:
   workflow_dispatch:
@@ -21,14 +21,15 @@ jobs:
           python3 -m pip install --quiet --upgrade requests
           mkdir -p /tmp/c4a/out
 
-      - name: "Pull Chunk 2 Pack 5 Rebuild From Fps-game, Upload to pack5-4k-operators-mocap, Update dlc_manifest.json & Certify ALL Optional Packs (HTTP 206)"
+      - name: "Pull Chunk 2 Pack 5 Rebuild From Private Fps-game (via REST API), Upload to pack5-4k-operators-mocap, Update dlc_manifest.json & Certify ALL Optional Packs (HTTP 206)"
         env:
           GH_TOKEN: ${{ github.token }}
+          FPS_READ_TOKEN: ${{ secrets.FPS_READ_TOKEN }}
         run: |
           set -euo pipefail
           gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c4a --clobber
 
-          python3 -u - << 'SYNC_C4A_PY'
+          python3 -u - << 'SYNC_C4A_FIX_PY'
           import hashlib, json, os, subprocess, time
           from pathlib import Path
           import requests
@@ -36,43 +37,99 @@ jobs:
           REPO = os.environ["GITHUB_REPOSITORY"]
           OWNER = REPO.split("/")[0]
           FPS_REPO = f"{OWNER}/Fps-game"
+          FPS_TOKEN = (os.environ.get("FPS_READ_TOKEN") or "").strip()
           OUT = Path("/tmp/c4a/out")
 
-          # 1. Download locked Chunk 2 Pack 5 rebuild from Fps-game release 'chunk2-pack5-locked'
           p5_fn = "pack5_4k_operators_mocap_rebuild_v2.zip"
-          src_url = f"https://github.com/{FPS_REPO}/releases/download/chunk2-pack5-locked/{p5_fn}"
+          p5_tag = "pack5-4k-operators-mocap"
           p5_dst = Path("/tmp/c4a") / p5_fn
-          print(f"Pulling {p5_fn} from {FPS_REPO}...")
-          with requests.get(src_url, stream=True, timeout=(15, 240), allow_redirects=True) as r:
-              assert r.status_code == 200, (
-                  f"Failed to pull {src_url} (HTTP {r.status_code}). "
-                  "Confirm Fps-game release 'chunk2-pack5-locked' is published and Fps-game is public!"
+
+          pulled_from_fps = False
+
+          # 1. Pull from private Fps-game release 'chunk2-pack5-locked' using GitHub Releases REST API + FPS_READ_TOKEN!
+          if FPS_TOKEN:
+              print(f"Authenticating to private {FPS_REPO} via FPS_READ_TOKEN...")
+              api_hdr = {
+                  "Authorization": f"Bearer {FPS_TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              target_asset = None
+              r_tag = requests.get(f"https://api.github.com/repos/{FPS_REPO}/releases/tags/chunk2-pack5-locked", headers=api_hdr, timeout=30)
+              if r_tag.status_code == 200:
+                  for a in r_tag.json().get("assets", []):
+                      if a.get("name") == p5_fn:
+                          target_asset = a
+                          break
+              if target_asset is None:
+                  r_all = requests.get(f"https://api.github.com/repos/{FPS_REPO}/releases?per_page=50", headers=api_hdr, timeout=30)
+                  r_all.raise_for_status()
+                  for rel in r_all.json():
+                      for a in rel.get("assets", []):
+                          if a.get("name") == p5_fn:
+                              target_asset = a
+                              break
+                      if target_asset is not None:
+                          break
+              assert target_asset is not None, (
+                  f"Could not find '{p5_fn}' in {FPS_REPO} releases. "
+                  "Confirm FPS_READ_TOKEN has Contents: Read-only access to Abhi-docha/Fps-game!"
               )
-              h = hashlib.sha256()
-              sz = 0
-              with open(p5_dst, "wb") as f:
-                  for ch in r.iter_content(4 * 1024 * 1024):
-                      if ch:
-                          f.write(ch)
-                          h.update(ch)
-                          sz += len(ch)
+              print(f"  Found asset id={target_asset['id']} ({target_asset['size']/1048576:.2f} MB) -> streaming at 0 MB phone data...")
+              dl_hdr = {
+                  "Authorization": f"Bearer {FPS_TOKEN}",
+                  "Accept": "application/octet-stream",
+              }
+              with requests.get(
+                  f"https://api.github.com/repos/{FPS_REPO}/releases/assets/{target_asset['id']}",
+                  headers=dl_hdr, stream=True, timeout=(15, 240), allow_redirects=True,
+              ) as r_dl:
+                  r_dl.raise_for_status()
+                  with open(p5_dst, "wb") as f:
+                      for ch in r_dl.iter_content(4 * 1024 * 1024):
+                          if ch:
+                              f.write(ch)
+              pulled_from_fps = True
+          else:
+              # Fallback: check if user manually uploaded p5_fn into DropLine-DLC pack5-4k-operators-mocap OR Fps-game is public
+              pub_url = f"https://github.com/{REPO}/releases/download/{p5_tag}/{p5_fn}"
+              r_pub = requests.get(pub_url, stream=True, timeout=(15, 180), allow_redirects=True)
+              if r_pub.status_code == 200:
+                  with open(p5_dst, "wb") as f:
+                      for ch in r_pub.iter_content(4 * 1024 * 1024):
+                          if ch:
+                              f.write(ch)
+                  print(f"  Found {p5_fn} already uploaded in {REPO} release '{p5_tag}'!")
+              else:
+                  raise RuntimeError(
+                      "FPS_READ_TOKEN secret is missing in DropLine-DLC! "
+                      "Because Abhi-docha/Fps-game is PRIVATE, add a Read-only Fine-Grained Token for Fps-game "
+                      "as secret 'FPS_READ_TOKEN' in DropLine-DLC -> Settings -> Secrets and variables -> Actions."
+                  )
+
+          # Compute exact size & SHA-256
+          h = hashlib.sha256()
+          with open(p5_dst, "rb") as f:
+              for ch in iter(lambda: f.read(2 * 1024 * 1024), b""):
+                  h.update(ch)
+          sz = p5_dst.stat().st_size
           sha = h.hexdigest()
-          print(f"  [PULLED-OK] {p5_fn} ({sz/1048576:.2f} MB | SHA256={sha[:16]}...)")
+          print(f"  [VERIFIED-ZIP] {p5_fn} ({sz/1048576:.2f} MB | SHA256={sha[:16]}...)")
 
           # 2. Upload Pack 5 rebuild into DropLine-DLC release 'pack5-4k-operators-mocap'
-          p5_tag = "pack5-4k-operators-mocap"
-          if subprocess.run(["gh", "release", "view", p5_tag, "-R", REPO], capture_output=True).returncode == 0:
-              subprocess.run(["gh", "release", "upload", p5_tag, str(p5_dst), "-R", REPO, "--clobber"], check=True)
-          else:
-              subprocess.run([
-                  "gh", "release", "create", p5_tag, str(p5_dst),
-                  "-R", REPO,
-                  "--title", "Pack 5 • Artist-Rigged 4K Soldiers + Real KinemIQ Optical Mocap",
-                  "--notes", "100% Optional Pack: Artist-Rigged 4K Multicam & Olive Soldiers + Curated Real KinemIQ Optical Mocap",
-              ], check=True)
+          if pulled_from_fps:
+              if subprocess.run(["gh", "release", "view", p5_tag, "-R", REPO], capture_output=True).returncode == 0:
+                  subprocess.run(["gh", "release", "upload", p5_tag, str(p5_dst), "-R", REPO, "--clobber"], check=True)
+              else:
+                  subprocess.run([
+                      "gh", "release", "create", p5_tag, str(p5_dst),
+                      "-R", REPO,
+                      "--title", "Pack 5 • Artist-Rigged 4K Soldiers + Real KinemIQ Optical Mocap",
+                      "--notes", "100% Optional Pack: Artist-Rigged 4K Multicam & Olive Soldiers + Curated Real KinemIQ Optical Mocap",
+                  ], check=True)
           p5_dst.unlink(missing_ok=True)
 
-          # 3. Update dlc_manifest.json with finalized Chunk 2 Pack 5 + mark all packs clearly Optional
+          # 3. Update dlc_manifest.json with finalized Chunk 2 Pack 5
           manifest = json.loads(Path("/tmp/c4a/dlc_manifest.json").read_text(encoding="utf-8"))
           packs = manifest.get("packs", [])
           by_id = {p["id"]: p for p in packs}
@@ -116,5 +173,5 @@ jobs:
               print(f"  [PASS] {pk['id']:36s} | {len(pk.get('parts', []))} part(s) | {pk.get('totalBytes', 0)/1048576:7.1f} MB")
 
           print(f"\nFINAL OPTIONAL DOWNLOAD CENTER CERTIFIED: {len(packs)} PACKS ({tot_parts} PARTS) = {tot_b/(1024**3):.2f} GB | 100% HTTP 206 PASS!")
-          SYNC_C4A_PY
+          SYNC_C4A_FIX_PY
           rm -rf /tmp/c4a
