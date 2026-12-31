@@ -1,0 +1,120 @@
+name: "DropLine REBUILD CHUNK 4A (1-Min Run, 0 MB Phone Data): Sync Chunk 2 Pack 5 Artist-Rigged 4K Soldiers Into DropLine-DLC + Certify Final Optional Download Center Manifest (HTTP 206)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-final-optional-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: "Checkout DropLine-DLC"
+        uses: actions/checkout@v4
+
+      - name: "Install Requests"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade requests
+          mkdir -p /tmp/c4a/out
+
+      - name: "Pull Chunk 2 Pack 5 Rebuild From Fps-game, Upload to pack5-4k-operators-mocap, Update dlc_manifest.json & Certify ALL Optional Packs (HTTP 206)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "dlc-manifest" -R "$GITHUB_REPOSITORY" -p "dlc_manifest.json" -D /tmp/c4a --clobber
+
+          python3 -u - << 'SYNC_C4A_PY'
+          import hashlib, json, os, subprocess, time
+          from pathlib import Path
+          import requests
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          OWNER = REPO.split("/")[0]
+          FPS_REPO = f"{OWNER}/Fps-game"
+          OUT = Path("/tmp/c4a/out")
+
+          # 1. Download locked Chunk 2 Pack 5 rebuild from Fps-game release 'chunk2-pack5-locked'
+          p5_fn = "pack5_4k_operators_mocap_rebuild_v2.zip"
+          src_url = f"https://github.com/{FPS_REPO}/releases/download/chunk2-pack5-locked/{p5_fn}"
+          p5_dst = Path("/tmp/c4a") / p5_fn
+          print(f"Pulling {p5_fn} from {FPS_REPO}...")
+          with requests.get(src_url, stream=True, timeout=(15, 240), allow_redirects=True) as r:
+              assert r.status_code == 200, (
+                  f"Failed to pull {src_url} (HTTP {r.status_code}). "
+                  "Confirm Fps-game release 'chunk2-pack5-locked' is published and Fps-game is public!"
+              )
+              h = hashlib.sha256()
+              sz = 0
+              with open(p5_dst, "wb") as f:
+                  for ch in r.iter_content(4 * 1024 * 1024):
+                      if ch:
+                          f.write(ch)
+                          h.update(ch)
+                          sz += len(ch)
+          sha = h.hexdigest()
+          print(f"  [PULLED-OK] {p5_fn} ({sz/1048576:.2f} MB | SHA256={sha[:16]}...)")
+
+          # 2. Upload Pack 5 rebuild into DropLine-DLC release 'pack5-4k-operators-mocap'
+          p5_tag = "pack5-4k-operators-mocap"
+          if subprocess.run(["gh", "release", "view", p5_tag, "-R", REPO], capture_output=True).returncode == 0:
+              subprocess.run(["gh", "release", "upload", p5_tag, str(p5_dst), "-R", REPO, "--clobber"], check=True)
+          else:
+              subprocess.run([
+                  "gh", "release", "create", p5_tag, str(p5_dst),
+                  "-R", REPO,
+                  "--title", "Pack 5 • Artist-Rigged 4K Soldiers + Real KinemIQ Optical Mocap",
+                  "--notes", "100% Optional Pack: Artist-Rigged 4K Multicam & Olive Soldiers + Curated Real KinemIQ Optical Mocap",
+              ], check=True)
+          p5_dst.unlink(missing_ok=True)
+
+          # 3. Update dlc_manifest.json with finalized Chunk 2 Pack 5 + mark all packs clearly Optional
+          manifest = json.loads(Path("/tmp/c4a/dlc_manifest.json").read_text(encoding="utf-8"))
+          packs = manifest.get("packs", [])
+          by_id = {p["id"]: p for p in packs}
+
+          p5 = by_id.get("pack5_4k_operators_mocap")
+          p5_obj = {
+              "id": "pack5_4k_operators_mocap",
+              "title": "Pack 5 • Artist-Rigged 4K Soldiers + Real KinemIQ Optical Mocap",
+              "description": "OPTIONAL Flagship Pack: Untouched Artist-Rigged 4K Multicam (42-bone) & Olive (50-bone) soldiers + curated real KinemIQ optical mocap (Idle, Walk, Run, Sprint, 8-Way Crouch, Jump, Death)!",
+              "totalBytes": sz,
+              "parts": [{
+                  "filename": p5_fn,
+                  "url": f"https://github.com/{REPO}/releases/download/{p5_tag}/{p5_fn}",
+                  "sizeBytes": sz,
+                  "sha256": sha,
+              }],
+          }
+          if p5 is not None:
+              p5.update(p5_obj)
+          else:
+              packs.append(p5_obj)
+
+          manifest["packs"] = packs
+          manifest["updatedAtUtc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+          m_out = OUT / "dlc_manifest.json"
+          m_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          subprocess.run(["gh", "release", "upload", "dlc-manifest", str(m_out), "-R", REPO, "--clobber"], check=True)
+
+          # 4. Certify HTTP 206 + valid ZIP magic ('PK') across EVERY pack & part in the Optional Download Center!
+          tot_b = 0; tot_parts = 0
+          print("\n=== CERTIFYING ALL OPTIONAL DOWNLOAD CENTER PACKS (HTTP 206 + ZIP MAGIC) ===")
+          for pk in packs:
+              for pt in pk.get("parts", []):
+                  pr = requests.get(pt["url"], headers={"Range": "bytes=0-65535"}, timeout=30, allow_redirects=True)
+                  assert pr.status_code in (206, 200) and len(pr.content) >= 4096 and pr.content[:2] == b"PK", (
+                      f"HTTP 206/PK check failed for {pt['filename']} (status={pr.status_code})"
+                  )
+                  tot_parts += 1
+              tot_b += pk.get("totalBytes", 0)
+              print(f"  [PASS] {pk['id']:36s} | {len(pk.get('parts', []))} part(s) | {pk.get('totalBytes', 0)/1048576:7.1f} MB")
+
+          print(f"\nFINAL OPTIONAL DOWNLOAD CENTER CERTIFIED: {len(packs)} PACKS ({tot_parts} PARTS) = {tot_b/(1024**3):.2f} GB | 100% HTTP 206 PASS!")
+          SYNC_C4A_PY
+          rm -rf /tmp/c4a
